@@ -867,8 +867,8 @@ impl<T: Task> Queue<T> {
 
             // Update previous in-progress task attempts to mark them as failed.
             //
-            // This ensures that if a stuck task was selected, we also update its attempt
-            // row.
+            // This ensures that if a stuck task was selected, we also update
+            // its attempt row.
             sqlx::query!(
                 r#"
                 update underway.task_attempt
@@ -1506,7 +1506,7 @@ impl InProgressTask {
         try_acquire_advisory_xact_lock(tx, &self.lock_key()).await
     }
 
-    fn lock_key(&self) -> Cow<str> {
+    fn lock_key(&self) -> Cow<'_, str> {
         match &self.concurrency_key {
             Some(concurrency_key) => Cow::Borrowed(concurrency_key),
             None => Cow::Owned(self.id.to_string()),
@@ -1528,10 +1528,10 @@ async fn try_acquire_advisory_xact_lock(
 }
 
 #[instrument(skip(conn, lock), err)]
-pub(crate) async fn try_acquire_advisory_lock<'lock, C>(
+pub(crate) async fn try_acquire_advisory_lock<C>(
     conn: C,
-    lock: &'lock PgAdvisoryLock,
-) -> Result<Option<PgAdvisoryLockGuard<'lock, C>>>
+    lock: &PgAdvisoryLock,
+) -> Result<Option<PgAdvisoryLockGuard<C>>>
 where
     C: AsMut<PgConnection>,
 {
@@ -2577,8 +2577,8 @@ mod tests {
         // Enqueue a task
         let task_id = queue.enqueue(&pool, &task, &input).await?;
 
-        // TODO: Converting PgInterval to Span may need to be revisited as minutes and
-        // seconds do no properly line up.
+        // TODO: Converting PgInterval to Span may need to be revisited as
+        // minutes and seconds do no properly line up.
         let delay = 1.minute();
 
         let mut conn = pool.acquire().await?;

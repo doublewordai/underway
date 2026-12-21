@@ -1586,8 +1586,8 @@ where
         let mut scheduler = self.scheduler();
         scheduler.set_shutdown_token(shutdown_token.clone());
 
-        // Spawn the tasks using `tokio::spawn` to decouple them from polling the
-        // `Future`.
+        // Spawn the tasks using `tokio::spawn` to decouple them from polling
+        // the `Future`.
         let worker_handle = tokio::spawn(async move { worker.run().await.map_err(Error::from) });
         let scheduler_handle =
             tokio::spawn(async move { scheduler.run().await.map_err(Error::from) });
@@ -1649,19 +1649,20 @@ where
 
         // SAFETY:
         //
-        // We are extending the lifetime of `tx` to `'static` to satisfy the trait
-        // object requirements in `StepExecutor`. This is sound because:
+        // We are extending the lifetime of `tx` to `'static` to satisfy the
+        // trait object requirements in `StepExecutor`. This is sound because:
         //
         // 1. The `execute` method awaits the future returned by `execute_step`
-        //    immediately, ensuring that `tx` remains valid during the entire operation.
-        // 2. `step_tx` does not escape the scope of the `execute` method; it is not
-        //    stored or moved elsewhere.
-        // 3. The `Context` and any data derived from `step_tx` are used only within the
-        //    `execute_step` method and its returned future.
+        //    immediately, ensuring that `tx` remains valid during the entire
+        //    operation.
+        // 2. `step_tx` does not escape the scope of the `execute` method; it is
+        //    not stored or moved elsewhere.
+        // 3. The `Context` and any data derived from `step_tx` are used only
+        //    within the `execute_step` method and its returned future.
         //
-        // As a result, even though we are claiming a `'static` lifetime for `tx`, we
-        // ensure that it does not actually outlive its true lifetime, maintaining
-        // soundness.
+        // As a result, even though we are claiming a `'static` lifetime for
+        // `tx`, we ensure that it does not actually outlive its true lifetime,
+        // maintaining soundness.
         //
         // Note: This is a workaround due to limitations with trait objects and
         // lifetimes in async contexts. Be cautious with any changes that might
@@ -1681,7 +1682,8 @@ where
         let step_result = match step.execute_step(cx, step_input).await {
             Ok(result) => result,
             Err(err) => {
-                // N.B.: Commit the transaction to ensure attempt rows are persisted.
+                // N.B.: Commit the transaction to ensure attempt rows are
+                // persisted.
                 tx.commit().await?;
                 return Err(err);
             }
@@ -2823,7 +2825,8 @@ mod tests {
 
         // TODO: This really should be a method on `Queue`.
         //
-        // Return the task back to the queue so we can process it with the worker.
+        // Return the task back to the queue so we can process it with the
+        // worker.
         sqlx::query!(
             "update underway.task set state = $2 where id = $1",
             dequeued_task.id as _,
@@ -2983,7 +2986,8 @@ mod tests {
 
         // TODO: This really should be a method on `Queue`.
         //
-        // Return the task back to the queue so we can process it with the worker.
+        // Return the task back to the queue so we can process it with the
+        // worker.
         sqlx::query!(
             "update underway.task set state = $2 where id = $1",
             dequeued_task.id as _,

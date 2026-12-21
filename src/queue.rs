@@ -867,8 +867,8 @@ impl<T: Task> Queue<T> {
 
             // Update previous in-progress task attempts to mark them as failed.
             //
-            // This ensures that if a stuck task was selected, we also update its attempt
-            // row.
+            // This ensures that if a stuck task was selected, we also update
+            // its attempt row.
             sqlx::query!(
                 r#"
                 update underway.task_attempt
@@ -2577,8 +2577,8 @@ mod tests {
         // Enqueue a task
         let task_id = queue.enqueue(&pool, &task, &input).await?;
 
-        // TODO: Converting PgInterval to Span may need to be revisited as minutes and
-        // seconds do no properly line up.
+        // TODO: Converting PgInterval to Span may need to be revisited as
+        // minutes and seconds do no properly line up.
         let delay = 1.minute();
 
         let mut conn = pool.acquire().await?;

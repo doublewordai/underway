@@ -173,7 +173,8 @@ pub struct Worker<T: Task> {
     queue: Arc<Queue<T>>,
     task: Arc<T>,
 
-    // Limits the number of concurrent `Task::execute` invocations this worker will be allowed.
+    // Limits the number of concurrent `Task::execute` invocations this worker
+    // will be allowed.
     concurrency_limit: usize,
 
     // When this token is cancelled the queue has been shutdown.
@@ -650,11 +651,13 @@ impl<T: Task + Sync> Worker<T> {
                             continue;
                         }
                         Ok(Some(_)) => {
-                            // Since we just processed a task, we'll try again in case there's more.
+                            // Since we just processed a task, we'll try again
+                            // in case there's more.
                             continue;
                         }
                         Ok(None) => {
-                            // We tried to process a task but found none so we'll stop trying.
+                            // We tried to process a task but found none so
+                            // we'll stop trying.
                             tracing::trace!("No task found");
                             break;
                         }
@@ -745,7 +748,8 @@ impl<T: Task + Sync> Worker<T> {
         // Transaction scoped to the task execution.
         let mut tx = self.queue.pool.begin().await?;
 
-        // Acquire an advisory lock on either the concurrency key or the task ID.
+        // Acquire an advisory lock on either the concurrency key or the task
+        // ID.
         if !in_progress_task.try_acquire_lock(&mut tx).await? {
             return Ok(None);
         }
@@ -770,8 +774,8 @@ impl<T: Task + Sync> Worker<T> {
                 loop {
                     tracing::trace!("Recording task heartbeat");
 
-                    // N.B.: Heartbeats are recorded outside of the transaction to ensure
-                    // visibility.
+                    // N.B.: Heartbeats are recorded outside of the transaction
+                    // to ensure visibility.
                     if let Err(err) = in_progress_task.record_heartbeat(&pool).await {
                         tracing::error!(err = %err, "Failed to record task heartbeat");
                     };
@@ -1128,7 +1132,8 @@ mod tests {
         // New tasks shouldn't be processed
         queue.enqueue(&pool, &LongRunningTask, &()).await?;
 
-        // Wait to ensure a worker would have seen the new task if one were processing
+        // Wait to ensure a worker would have seen the new task if one were
+        // processing
         tokio::time::sleep(StdDuration::from_secs(1)).await;
 
         let succeeded = sqlx::query_scalar!(

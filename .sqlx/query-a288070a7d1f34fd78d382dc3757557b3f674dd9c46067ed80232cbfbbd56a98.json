@@ -19,6 +19,12 @@
               ]
             }
           }
+        },
+        "origin": {
+          "Table": {
+            "table": "underway.task_attempt",
+            "name": "state"
+          }
         }
       }
     ],

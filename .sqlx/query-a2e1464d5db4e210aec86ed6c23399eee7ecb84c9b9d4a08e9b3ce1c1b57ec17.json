@@ -19,12 +19,24 @@
               ]
             }
           }
+        },
+        "origin": {
+          "Table": {
+            "table": "underway.task",
+            "name": "state"
+          }
         }
       },
       {
         "ordinal": 1,
         "name": "delay",
-        "type_info": "Interval"
+        "type_info": "Interval",
+        "origin": {
+          "Table": {
+            "table": "underway.task",
+            "name": "delay"
+          }
+        }
       }
     ],
     "parameters": {

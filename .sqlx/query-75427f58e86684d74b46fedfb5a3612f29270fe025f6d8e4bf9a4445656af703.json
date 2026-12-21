@@ -6,7 +6,13 @@
       {
         "ordinal": 0,
         "name": "concurrency_key",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "underway.task",
+            "name": "concurrency_key"
+          }
+        }
       }
     ],
     "parameters": {

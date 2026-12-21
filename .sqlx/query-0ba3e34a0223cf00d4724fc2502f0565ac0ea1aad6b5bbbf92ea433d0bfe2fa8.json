@@ -6,7 +6,13 @@
       {
         "ordinal": 0,
         "name": "last_heartbeat_at: i64",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "underway.task",
+            "name": "last_heartbeat_at"
+          }
+        }
       }
     ],
     "parameters": {

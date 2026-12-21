@@ -1506,7 +1506,7 @@ impl InProgressTask {
         try_acquire_advisory_xact_lock(tx, &self.lock_key()).await
     }
 
-    fn lock_key(&self) -> Cow<str> {
+    fn lock_key(&self) -> Cow<'_, str> {
         match &self.concurrency_key {
             Some(concurrency_key) => Cow::Borrowed(concurrency_key),
             None => Cow::Owned(self.id.to_string()),
@@ -1528,10 +1528,10 @@ async fn try_acquire_advisory_xact_lock(
 }
 
 #[instrument(skip(conn, lock), err)]
-pub(crate) async fn try_acquire_advisory_lock<'lock, C>(
+pub(crate) async fn try_acquire_advisory_lock<C>(
     conn: C,
-    lock: &'lock PgAdvisoryLock,
-) -> Result<Option<PgAdvisoryLockGuard<'lock, C>>>
+    lock: &PgAdvisoryLock,
+) -> Result<Option<PgAdvisoryLockGuard<C>>>
 where
     C: AsMut<PgConnection>,
 {

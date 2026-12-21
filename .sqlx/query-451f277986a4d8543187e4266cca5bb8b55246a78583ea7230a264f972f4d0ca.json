@@ -30,6 +30,12 @@
               ]
             }
           }
+        },
+        "origin": {
+          "Table": {
+            "table": "underway.task",
+            "name": "retry_policy"
+          }
         }
       }
     ],

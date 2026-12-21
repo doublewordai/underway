@@ -6,13 +6,7 @@
       {
         "ordinal": 0,
         "name": "task_id",
-        "type_info": "Uuid",
-        "origin": {
-          "Table": {
-            "table": "underway.task_attempt",
-            "name": "task_id"
-          }
-        }
+        "type_info": "Uuid"
       },
       {
         "ordinal": 1,
@@ -24,30 +18,19 @@
               "Enum": [
                 "pending",
                 "in_progress",
+                "waiting",
                 "succeeded",
                 "cancelled",
                 "failed"
               ]
             }
           }
-        },
-        "origin": {
-          "Table": {
-            "table": "underway.task_attempt",
-            "name": "state"
-          }
         }
       },
       {
         "ordinal": 2,
         "name": "completed_at: i64",
-        "type_info": "Timestamptz",
-        "origin": {
-          "Table": {
-            "table": "underway.task_attempt",
-            "name": "completed_at"
-          }
-        }
+        "type_info": "Timestamptz"
       }
     ],
     "parameters": {

@@ -2,13 +2,17 @@ use std::{result::Result as StdResult, str::FromStr, sync::Arc, time::Duration a
 
 use jiff::{tz::TimeZone, Zoned};
 use jiff_cron::{Schedule, ScheduleIterator};
-use sqlx::postgres::{PgAdvisoryLock, PgListener};
-use tokio::time::Instant;
+use sqlx::postgres::PgAdvisoryLock;
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
 use crate::{
-    queue::{shutdown_channel, try_acquire_advisory_lock, Error as QueueError},
+    queue::{
+        connect_listener_with_retry, shutdown_channel, try_acquire_advisory_lock,
+        Error as QueueError,
+    },
+    task::{RetryCount, RetryPolicy},
     Queue, Task,
 };
 
@@ -51,6 +55,9 @@ pub struct Scheduler<T: Task> {
 
     // When this token is cancelled the queue has been shutdown.
     shutdown_token: CancellationToken,
+
+    // Backoff policy for reconnecting when PostgreSQL connection is lost.
+    reconnect_backoff: RetryPolicy,
 }
 
 impl<T: Task> Scheduler<T> {
@@ -107,6 +114,7 @@ impl<T: Task> Scheduler<T> {
             queue_lock,
             task,
             shutdown_token: CancellationToken::new(),
+            reconnect_backoff: RetryPolicy::default(),
         }
     }
 
@@ -157,6 +165,71 @@ impl<T: Task> Scheduler<T> {
     /// ```
     pub fn set_shutdown_token(&mut self, shutdown_token: CancellationToken) {
         self.shutdown_token = shutdown_token;
+    }
+
+    /// Sets the backoff policy for PostgreSQL reconnection attempts.
+    ///
+    /// This policy controls the exponential backoff behavior when the
+    /// scheduler's PostgreSQL listener connection is lost and needs to
+    /// reconnect. This helps avoid overwhelming the database during
+    /// connection issues.
+    ///
+    /// Defaults to 1 second initial interval, 60 second max interval, 2.0
+    /// coefficient and 0.5 jitter_factor.
+    ///
+    /// **Note**: The `max_attempts` field is ignored for reconnection - the
+    /// scheduler will keep retrying until successful or until shutdown.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// # use sqlx::{PgPool, Transaction, Postgres};
+    /// # use underway::{Task, task::Result as TaskResult, Queue, Scheduler};
+    /// use underway::task::RetryPolicy;
+    ///
+    /// # struct ExampleTask;
+    /// # impl Task for ExampleTask {
+    /// #     type Input = ();
+    /// #     type Output = ();
+    /// #     async fn execute(
+    /// #         &self,
+    /// #         _: Transaction<'_, Postgres>,
+    /// #         _: Self::Input,
+    /// #     ) -> TaskResult<Self::Output> {
+    /// #         Ok(())
+    /// #     }
+    /// # }
+    /// # use tokio::runtime::Runtime;
+    /// # fn main() {
+    /// # let rt = Runtime::new().unwrap();
+    /// # rt.block_on(async {
+    /// # let pool = PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+    /// # let queue = Queue::builder()
+    /// #    .name("example")
+    /// #    .pool(pool.clone())
+    /// #    .build()
+    /// #    .await?;
+    /// # let task = ExampleTask;
+    /// # let mut scheduler = Scheduler::new(queue.into(), task);
+    /// # /*
+    /// let mut scheduler = { /* A `Scheduler`. */ };
+    /// # */
+    /// #
+    ///
+    /// // Set a custom backoff policy for reconnection.
+    /// let backoff = RetryPolicy::builder()
+    ///     .initial_interval_ms(2_000) // 2 seconds
+    ///     .max_interval_ms(60_000) // 1 minute
+    ///     .backoff_coefficient(2.5)
+    ///     .jitter_factor(0.5)
+    ///     .build();
+    /// scheduler.set_reconnect_backoff(backoff);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # });
+    /// # }
+    /// ```
+    pub fn set_reconnect_backoff(&mut self, backoff: RetryPolicy) {
+        self.reconnect_backoff = backoff;
     }
 
     /// Cancels the shutdown token causing the scheduler to exit.
@@ -258,59 +331,114 @@ impl<T: Task> Scheduler<T> {
     /// ```
     #[instrument(skip(self), fields(queue.name = self.queue.name), err)]
     pub async fn run(&self) -> Result {
-        let conn = self.queue.pool.acquire().await?;
-        let Some(guard) = try_acquire_advisory_lock(conn, &self.queue_lock).await? else {
-            tracing::trace!("Scheduler could not acquire lock, exiting");
-            return Ok(());
-        };
+        let mut retry_count: RetryCount = 1;
 
-        let Some((zoned_schedule, input)) = self.queue.task_schedule(&self.queue.pool).await?
-        else {
-            // No schedule configured, so we'll exit.
-            return Ok(());
-        };
+        // Outer loop: handle reconnection logic for the scheduler's Postgres
+        // listener.
+        'reconnect: loop {
+            // Compute current reconnect backoff
+            let reconnect_backoff_span = self.reconnect_backoff.calculate_delay(retry_count);
+            let reconnect_backoff = crate::duration::span_to_duration(reconnect_backoff_span)?;
 
-        // Set up a listener for shutdown notifications
-        let mut shutdown_listener = PgListener::connect_with(&self.queue.pool).await?;
-        let chan = shutdown_channel();
-        shutdown_listener.listen(chan).await?;
+            let conn = match self.queue.pool.acquire().await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::error!(
+                        %err,
+                        backoff_secs = reconnect_backoff.as_secs(),
+                        attempt = retry_count,
+                        "Failed to acquire database connection for scheduler, retrying after backoff"
+                    );
+                    sleep(reconnect_backoff).await;
+                    retry_count = retry_count.saturating_add(1);
+                    continue 'reconnect;
+                }
+            };
 
-        // TODO: Handle updates to schedules?
+            let Some(guard) = try_acquire_advisory_lock(conn, &self.queue_lock).await? else {
+                tracing::trace!("Scheduler could not acquire lock, exiting");
+                return Ok(());
+            };
 
-        for next in zoned_schedule.iter() {
-            tracing::debug!(?next, "Waiting until next scheduled task enqueue");
+            // Set up a listener for shutdown notifications
+            let chan = shutdown_channel();
+            let mut shutdown_listener =
+                connect_listener_with_retry(&self.queue.pool, &[chan], &self.reconnect_backoff)
+                    .await?;
 
-            tokio::select! {
-                notify_shutdown = shutdown_listener.recv() => {
-                    match notify_shutdown {
-                        Ok(_) => {
-                            self.shutdown_token.cancel();
-                        },
-                        Err(err) => {
-                            tracing::error!(%err, "Postgres shutdown notification error");
+            tracing::info!("Scheduler PostgreSQL listener connected successfully");
+            retry_count = 1;
+
+            let schedule_refresh = StdDuration::from_secs(5);
+
+            loop {
+                let Some((zoned_schedule, _)) = self.queue.task_schedule(&self.queue.pool).await?
+                else {
+                    // No schedule configured, so we'll exit.
+                    return Ok(());
+                };
+
+                let Some(next) = zoned_schedule.iter().next() else {
+                    tokio::time::sleep(schedule_refresh).await;
+                    continue;
+                };
+
+                tracing::debug!(?next, "Waiting until next scheduled task enqueue");
+
+                let tz = next.time_zone();
+                let now = Zoned::now().with_time_zone(tz.to_owned());
+                let until_next = next.duration_until(&now).unsigned_abs();
+                let should_dispatch = until_next <= schedule_refresh;
+                let wait_for = if should_dispatch {
+                    until_next
+                } else {
+                    schedule_refresh
+                };
+
+                tokio::select! {
+                    notify_shutdown = shutdown_listener.recv() => {
+                        match notify_shutdown {
+                            Ok(_) => {
+                                self.shutdown_token.cancel();
+                            },
+                            Err(err) => {
+                                tracing::warn!(%err, "Scheduler shutdown listener connection lost, reconnecting");
+                                continue 'reconnect;
+                            }
+                        }
+                    }
+
+                    _ = self.shutdown_token.cancelled() => {
+                        break;
+                    }
+
+                    _ = tokio::time::sleep(wait_for) => {
+                        if should_dispatch {
+                            self.process_next_schedule().await?;
                         }
                     }
                 }
-
-                _ = self.shutdown_token.cancelled() => {
-                    guard.release_now().await?;
-                    break
-                }
-
-                _ = wait_until(&next) => {
-                    self.process_next_schedule(&input).await?
-                }
             }
+
+            guard.release_now().await?;
+
+            // Exit the reconnect loop once we have completed the schedule
+            // iteration.
+            break;
         }
 
         Ok(())
     }
 
     #[instrument(skip_all, fields(task.id = tracing::field::Empty), err)]
-    async fn process_next_schedule(&self, input: &T::Input) -> Result {
+    async fn process_next_schedule(&self) -> Result {
+        let Some((_, input)) = self.queue.task_schedule(&self.queue.pool).await? else {
+            return Ok(());
+        };
+
         let task_id = self
             .queue
-            .enqueue(&self.queue.pool, &self.task, input)
+            .enqueue(&self.queue.pool, &self.task, &input)
             .await?;
 
         tracing::Span::current().record("task.id", task_id.as_hyphenated().to_string());
@@ -323,6 +451,7 @@ fn queue_scheduler_lock(queue_name: &str) -> PgAdvisoryLock {
     PgAdvisoryLock::new(format!("{queue_name}-scheduler"))
 }
 
+#[cfg(test)]
 async fn wait_until(next: &Zoned) {
     let tz = next.time_zone();
     loop {
@@ -336,7 +465,7 @@ async fn wait_until(next: &Zoned) {
             break;
         }
 
-        tokio::time::sleep_until(Instant::now() + until_next).await;
+        tokio::time::sleep_until(tokio::time::Instant::now() + until_next).await;
     }
 }
 
@@ -392,14 +521,18 @@ impl Iterator for ZonedScheduleIterator<'_> {
     }
 }
 
+/// Zoned schedule errors.
 #[derive(Debug, thiserror::Error)]
 pub enum ZonedScheduleError {
+    /// Error returned by the `jiff` crate.
     #[error(transparent)]
     Jiff(#[from] jiff::Error),
 
+    /// Error returned by the `jiff-cron` crate.
     #[error(transparent)]
     Cron(#[from] jiff_cron::error::Error),
 
+    /// Error returned when a time zone or cron expression cannot be parsed.
     #[error("Parsing error: {0}")]
     Parse(String),
 }
@@ -507,12 +640,19 @@ mod tests {
         tokio::time::advance(StdDuration::from_secs(5)).await;
 
         handle.await.expect("Failed to run wait_until");
-        let elapsed: StdDuration = (&Zoned::now().with_time_zone(tz.to_owned()) - &next)
-            .try_into()
-            .unwrap();
+
+        // The important property is that it did not return early.
+        let now = Zoned::now().with_time_zone(tz.to_owned());
+        assert!(now >= next, "Returned before the target time");
+
+        // `wait_until` polls the wall clock, which tokio's paused timer does
+        // not advance, so it re-sleeps until real time catches up. How closely
+        // it lands past the target is down to scheduling, and a tight bound
+        // here just makes the test flaky on a loaded machine.
+        let elapsed: StdDuration = (&now - &next).try_into().unwrap();
         assert!(
-            elapsed < StdDuration::from_millis(10),
-            "Expected precise completion"
+            elapsed < StdDuration::from_secs(1),
+            "Expected completion near the target time, overshot by {elapsed:?}"
         );
     }
 

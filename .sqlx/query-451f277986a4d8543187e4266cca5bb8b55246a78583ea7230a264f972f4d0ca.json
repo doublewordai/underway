@@ -26,15 +26,13 @@
                 [
                   "backoff_coefficient",
                   "Float8"
+                ],
+                [
+                  "jitter_factor",
+                  "Float8"
                 ]
               ]
             }
-          }
-        },
-        "origin": {
-          "Table": {
-            "table": "underway.task",
-            "name": "retry_policy"
           }
         }
       }

@@ -13,30 +13,19 @@
               "Enum": [
                 "pending",
                 "in_progress",
+                "waiting",
                 "succeeded",
                 "cancelled",
                 "failed"
               ]
             }
           }
-        },
-        "origin": {
-          "Table": {
-            "table": "underway.task",
-            "name": "state"
-          }
         }
       },
       {
         "ordinal": 1,
         "name": "completed_at: i64",
-        "type_info": "Timestamptz",
-        "origin": {
-          "Table": {
-            "table": "underway.task",
-            "name": "completed_at"
-          }
-        }
+        "type_info": "Timestamptz"
       }
     ],
     "parameters": {

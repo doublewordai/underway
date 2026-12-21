@@ -6,24 +6,12 @@
       {
         "ordinal": 0,
         "name": "id",
-        "type_info": "Uuid",
-        "origin": {
-          "Table": {
-            "table": "underway.task",
-            "name": "id"
-          }
-        }
+        "type_info": "Uuid"
       },
       {
         "ordinal": 1,
         "name": "input",
-        "type_info": "Jsonb",
-        "origin": {
-          "Table": {
-            "table": "underway.task",
-            "name": "input"
-          }
-        }
+        "type_info": "Jsonb"
       },
       {
         "ordinal": 2,
@@ -48,39 +36,25 @@
                 [
                   "backoff_coefficient",
                   "Float8"
+                ],
+                [
+                  "jitter_factor",
+                  "Float8"
                 ]
               ]
             }
-          }
-        },
-        "origin": {
-          "Table": {
-            "table": "underway.task",
-            "name": "retry_policy"
           }
         }
       },
       {
         "ordinal": 3,
         "name": "concurrency_key",
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "underway.task",
-            "name": "concurrency_key"
-          }
-        }
+        "type_info": "Text"
       },
       {
         "ordinal": 4,
         "name": "priority",
-        "type_info": "Int4",
-        "origin": {
-          "Table": {
-            "table": "underway.task",
-            "name": "priority"
-          }
-        }
+        "type_info": "Int4"
       }
     ],
     "parameters": {

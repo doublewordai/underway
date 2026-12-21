@@ -6,13 +6,7 @@
       {
         "ordinal": 0,
         "name": "schedule",
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "underway.task_schedule",
-            "name": "schedule"
-          }
-        }
+        "type_info": "Text"
       }
     ],
     "parameters": {

@@ -13,17 +13,12 @@
               "Enum": [
                 "pending",
                 "in_progress",
+                "waiting",
                 "succeeded",
                 "cancelled",
                 "failed"
               ]
             }
-          }
-        },
-        "origin": {
-          "Table": {
-            "table": "underway.task",
-            "name": "state"
           }
         }
       }

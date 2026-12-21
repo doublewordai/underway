@@ -62,14 +62,14 @@
 //! # Processing tasks
 //!
 //! Note that while queues provide methods for enqueuing and dequeuing tasks,
-//! you will generaly not use these methods directly and instead use jobs and
-//! their workers, respectively.
+//! you will generaly not use these methods directly and instead use workflows
+//! and their workers, respectively.
 //!
-//! For example, `Job` provides an [`enqueue`](crate::Job::enqueue) method,
-//! which wraps its queue's enqueue method. Likewise, when a job spins up a
-//! worker via its [`run`](crate::Job::run) method, that worker uses its queue's
-//! dequeue method and in both cases there's no need to use the queue methods
-//! directly.
+//! For example, `Workflow` provides an [`enqueue`](crate::Workflow::enqueue)
+//! method, which wraps its queue's enqueue method. Likewise, when a workflow
+//! runtime starts workers via [`Runtime::run`](crate::Runtime::run), those
+//! workers use the queue's dequeue method and in both cases there's no need to
+//! use the queue methods directly.
 //!
 //! With that said, a queue may be interfaced with directly and operated
 //! manually if desired:
@@ -126,16 +126,18 @@
 //!
 //! Only tasks which are in the "pending" state or are otherwise considered
 //! stale (i.e. they have not updated their heartbeat within the expected time
-//! frame) and with remaining retries can be dequeued.
+//! frame) and with remaining retries can be dequeued. When a task is reclaimed
+//! due to a stale heartbeat, a new attempt is created and older attempts are
+//! fenced out from updating task state.
 //!
 //! # Scheduling tasks
 //!
 //! It's important to note that a schedule **must** be set on the queue before
 //! the scheduler can be run.
 //!
-//! As with task processing, jobs provide an interface for scheduling. For
-//! example, the [`schedule`](crate::Job::schedule) method schedules the job.
-//! Once scheduled, a scheduler must be run to ensure exeuction.
+//! As with task processing, workflows provide an interface for scheduling. For
+//! example, the [`schedule`](crate::Workflow::schedule) method schedules the
+//! workflow. Once scheduled, a scheduler must be run to ensure exeuction.
 //!
 //! Of course it's also possible to interface directly with the queue to achieve
 //! the same if desired. Schedules can be set with the
@@ -249,6 +251,16 @@ use crate::{
 };
 
 type Result<T = ()> = std::result::Result<T, Error>;
+
+#[derive(Clone, PartialEq)]
+struct BatchTaskConfig {
+    retry_policy: RetryPolicy,
+    timeout: StdDuration,
+    heartbeat: StdDuration,
+    ttl: StdDuration,
+    concurrency_key: Option<String>,
+    priority: i32,
+}
 
 /// Queue errors.
 #[derive(Debug, thiserror::Error)]
@@ -428,7 +440,7 @@ impl<T: Task> Queue<T> {
     where
         E: PgExecutor<'a>,
     {
-        self.enqueue_with_delay(executor, task, input, task.delay())
+        self.enqueue_with_delay(executor, task, input, task.delay_for(input))
             .await
     }
 
@@ -498,7 +510,7 @@ impl<T: Task> Queue<T> {
     where
         E: PgExecutor<'a>,
     {
-        let calculated_delay = task.delay().checked_add(delay)?;
+        let calculated_delay = task.delay_for(input).checked_add(delay)?;
         self.enqueue_with_delay(executor, task, input, calculated_delay)
             .await
     }
@@ -525,12 +537,12 @@ impl<T: Task> Queue<T> {
 
         let input_value = serde_json::to_value(input)?;
 
-        let retry_policy = task.retry_policy();
-        let timeout = task.timeout();
-        let heartbeat = task.heartbeat();
-        let ttl = task.ttl();
-        let concurrency_key = task.concurrency_key();
-        let priority = task.priority();
+        let retry_policy = task.retry_policy_for(input);
+        let timeout = task.timeout_for(input);
+        let heartbeat = task.heartbeat_for(input);
+        let ttl = task.ttl_for(input);
+        let concurrency_key = task.concurrency_key_for(input);
+        let priority = task.priority_for(input);
 
         tracing::Span::current().record("task.id", id.as_hyphenated().to_string());
 
@@ -544,18 +556,19 @@ impl<T: Task> Queue<T> {
               heartbeat,
               ttl,
               delay,
+              run_at,
               retry_policy,
               concurrency_key,
               priority
-            ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            ) values ($1, $2, $3, $4, $5, $6, $7, now() + $7, $8, $9, $10)
             "#,
             id as TaskId,
             self.name,
             input_value,
-            StdDuration::try_from(timeout)? as _,
-            StdDuration::try_from(heartbeat)? as _,
-            StdDuration::try_from(ttl)? as _,
-            StdDuration::try_from(delay)? as _,
+            crate::duration::span_to_duration(timeout)? as _,
+            crate::duration::span_to_duration(heartbeat)? as _,
+            crate::duration::span_to_duration(ttl)? as _,
+            crate::duration::span_to_duration(delay)? as _,
             retry_policy as RetryPolicy,
             concurrency_key,
             priority
@@ -567,7 +580,7 @@ impl<T: Task> Queue<T> {
     }
 
     /// Enqueues tasks in chunks (max 5000 per batch) within a single
-    /// transaction.
+    /// transaction, returning task IDs.
     ///
     /// # Example
     ///
@@ -611,58 +624,56 @@ impl<T: Task> Queue<T> {
     /// #
     ///
     /// // Enqueue a new task with input after five minutes.
-    /// let _ = queue.enqueue_multi(&pool, &task, &[(), ()]).await?;
+    /// let task_ids = queue.enqueue_many(&pool, &task, &[(), ()]).await?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// # });
     /// # }
     /// ```
     #[instrument(
-        name = "enqueue_multi",
+        name = "enqueue_many",
         skip(self, executor, task, inputs),
         fields(queue.name = self.name, task.id = tracing::field::Empty),
         err
     )]
-    pub async fn enqueue_multi<'a, E>(
+    pub async fn enqueue_many<'a, E>(
         &self,
         executor: E,
         task: &T,
         inputs: &[T::Input],
-    ) -> Result<usize>
+    ) -> Result<Vec<TaskId>>
     where
         E: PgExecutor<'a> + sqlx::Acquire<'a, Database = sqlx::Postgres>,
     {
-        self.enqueue_multi_wth_chunk_size(executor, task, inputs, 5000)
+        self.enqueue_many_with_chunk_size(executor, task, inputs, 5000)
             .await
     }
 
-    /// Same as `enqueue_multi`, but allows you to specify `chunk_size`
+    /// Same as `enqueue_many`, but allows you to specify `chunk_size`.
 
     #[instrument(
-        name = "enqueue_multi",
+        name = "enqueue_many",
         skip(self, executor, task, inputs),
         fields(queue.name = self.name, task.id = tracing::field::Empty),
         err
     )]
-    pub async fn enqueue_multi_wth_chunk_size<'a, E>(
+    pub async fn enqueue_many_with_chunk_size<'a, E>(
         &self,
         executor: E,
         task: &T,
         inputs: &[T::Input],
         chunk_size: usize,
-    ) -> Result<usize>
+    ) -> Result<Vec<TaskId>>
     where
         E: PgExecutor<'a> + sqlx::Acquire<'a, Database = sqlx::Postgres>,
     {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let tasks_number = inputs.len();
+        let mut task_ids = Vec::with_capacity(tasks_number);
 
         tracing::Span::current().record("tasks_numbers", tasks_number.to_string());
-
-        let timeout = task.timeout();
-        let heartbeat = task.heartbeat();
-        let ttl = task.ttl();
-        let retry_policy = task.retry_policy();
-        let concurrency_key = task.concurrency_key();
-        let priority = task.priority();
 
         let mut tx = executor.begin().await?;
 
@@ -670,49 +681,249 @@ impl<T: Task> Queue<T> {
             let mut ids = Vec::with_capacity(chunk.len());
             let mut input_values = Vec::with_capacity(chunk.len());
             let mut delays = Vec::with_capacity(chunk.len());
+            let mut configs = Vec::with_capacity(chunk.len());
 
             for input in chunk {
                 ids.push(TaskId::new());
                 input_values.push(serde_json::to_value(input)?);
-                delays.push(StdDuration::try_from(task.delay())?);
+                delays.push(crate::duration::span_to_duration(task.delay_for(input))?);
+                configs.push(BatchTaskConfig {
+                    retry_policy: task.retry_policy_for(input),
+                    timeout: crate::duration::span_to_duration(task.timeout_for(input))?,
+                    heartbeat: crate::duration::span_to_duration(task.heartbeat_for(input))?,
+                    ttl: crate::duration::span_to_duration(task.ttl_for(input))?,
+                    concurrency_key: task.concurrency_key_for(input),
+                    priority: task.priority_for(input),
+                });
             }
 
-            sqlx::query!(
-            r#"
-            insert into underway.task (
-              id,
-              task_queue_name,
-              input,
-              timeout,
-              heartbeat,
-              ttl,
-              delay,
-              retry_policy,
-              concurrency_key,
-              priority
-            )
-            select t.id, $1 as task_queue_name, t.input, $2 as timeout, $3 as heartbeat, $4 as ttl, t.delay, $5 as retry_policy, $6 as concurrency_key, $7 as priority
-            from unnest($8::uuid[], $9::jsonb[], $10::interval[]) as t(id, input, delay)
-            "#,
-            self.name,
-            StdDuration::try_from(timeout)? as _,
-            StdDuration::try_from(heartbeat)? as _,
-            StdDuration::try_from(ttl)? as _,
-            retry_policy as RetryPolicy,
-            concurrency_key,
-            priority,
+            if configs.is_empty() {
+                continue;
+            }
 
-            &ids as _,
-            &input_values,
-            delays as _,
-        )
-        .execute(tx.as_mut())
-        .await?;
+            let batch_config = configs.first().expect("Batch config should exist").clone();
+            let uniform_config = configs.iter().all(|config| config == &batch_config);
+
+            if uniform_config {
+                let BatchTaskConfig {
+                    retry_policy,
+                    timeout,
+                    heartbeat,
+                    ttl,
+                    concurrency_key,
+                    priority,
+                } = batch_config;
+
+                sqlx::query!(
+                    r#"
+                insert into underway.task (
+                  id,
+                  task_queue_name,
+                  input,
+                  timeout,
+                  heartbeat,
+                  ttl,
+                  delay,
+                  run_at,
+                  retry_policy,
+                  concurrency_key,
+                  priority
+                )
+                select
+                  t.id,
+                  $1 as task_queue_name,
+                  t.input,
+                  $2 as timeout,
+                  $3 as heartbeat,
+                  $4 as ttl,
+                  t.delay,
+                  now() + t.delay,
+                  $5 as retry_policy,
+                  $6 as concurrency_key,
+                  $7 as priority
+                from unnest(
+                  $8::uuid[],
+                  $9::jsonb[],
+                  $10::interval[]
+                ) as t(id, input, delay)
+                "#,
+                    self.name,
+                    timeout as _,
+                    heartbeat as _,
+                    ttl as _,
+                    retry_policy as RetryPolicy,
+                    concurrency_key,
+                    priority,
+                    &ids as _,
+                    &input_values,
+                    &delays as _,
+                )
+                .execute(tx.as_mut())
+                .await?;
+            } else {
+                let mut timeouts = Vec::with_capacity(chunk.len());
+                let mut heartbeats = Vec::with_capacity(chunk.len());
+                let mut ttls = Vec::with_capacity(chunk.len());
+                let mut retry_max_attempts = Vec::with_capacity(chunk.len());
+                let mut retry_initial_interval_ms = Vec::with_capacity(chunk.len());
+                let mut retry_max_interval_ms = Vec::with_capacity(chunk.len());
+                let mut retry_backoff_coefficients = Vec::with_capacity(chunk.len());
+                let mut retry_jitter_factors = Vec::with_capacity(chunk.len());
+                let mut concurrency_keys = Vec::with_capacity(chunk.len());
+                let mut priorities = Vec::with_capacity(chunk.len());
+
+                for config in &configs {
+                    timeouts.push(config.timeout);
+                    heartbeats.push(config.heartbeat);
+                    ttls.push(config.ttl);
+                    retry_max_attempts.push(config.retry_policy.max_attempts);
+                    retry_initial_interval_ms.push(config.retry_policy.initial_interval_ms);
+                    retry_max_interval_ms.push(config.retry_policy.max_interval_ms);
+                    retry_backoff_coefficients.push(config.retry_policy.backoff_coefficient);
+                    retry_jitter_factors.push(config.retry_policy.jitter_factor);
+                    concurrency_keys.push(config.concurrency_key.clone());
+                    priorities.push(config.priority);
+                }
+
+                sqlx::query!(
+                    r#"
+                insert into underway.task (
+                  id,
+                  task_queue_name,
+                  input,
+                  timeout,
+                  heartbeat,
+                  ttl,
+                  delay,
+                  run_at,
+                  retry_policy,
+                  concurrency_key,
+                  priority
+                )
+                select
+                  t.id,
+                  $1 as task_queue_name,
+                  t.input,
+                  t.timeout,
+                  t.heartbeat,
+                  t.ttl,
+                  t.delay,
+                  now() + t.delay,
+                  (
+                    t.retry_max_attempts,
+                    t.retry_initial_interval_ms,
+                    t.retry_max_interval_ms,
+                    t.retry_backoff_coefficient,
+                    t.retry_jitter_factor
+                  )::underway.task_retry_policy,
+                  t.concurrency_key,
+                  t.priority
+                from unnest(
+                  $2::uuid[],
+                  $3::jsonb[],
+                  $4::interval[],
+                  $5::interval[],
+                  $6::interval[],
+                  $7::interval[],
+                  $8::int4[],
+                  $9::int4[],
+                  $10::int4[],
+                  $11::float8[],
+                  $12::float8[],
+                  $13::text[],
+                  $14::int4[]
+                ) as t(
+                  id,
+                  input,
+                  timeout,
+                  heartbeat,
+                  ttl,
+                  delay,
+                  retry_max_attempts,
+                  retry_initial_interval_ms,
+                  retry_max_interval_ms,
+                  retry_backoff_coefficient,
+                  retry_jitter_factor,
+                  concurrency_key,
+                  priority
+                )
+                "#,
+                    self.name,
+                    &ids as _,
+                    &input_values,
+                    &timeouts as _,
+                    &heartbeats as _,
+                    &ttls as _,
+                    &delays as _,
+                    &retry_max_attempts as _,
+                    &retry_initial_interval_ms as _,
+                    &retry_max_interval_ms as _,
+                    &retry_backoff_coefficients as _,
+                    &retry_jitter_factors as _,
+                    &concurrency_keys as _,
+                    &priorities as _,
+                )
+                .execute(tx.as_mut())
+                .await?;
+            }
+
+            task_ids.extend(ids);
         }
 
         tx.commit().await?;
 
-        Ok(tasks_number)
+        Ok(task_ids)
+    }
+
+    async fn fail_stale_exhausted_tasks(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<Vec<TaskId>> {
+        let failed_task_ids = sqlx::query_scalar!(
+            r#"
+            with stale_exhausted as (
+                select t.id, t.current_attempt
+                from underway.task t
+                where t.task_queue_name = $1
+                  and t.state = $2
+                  and t.lease_expires_at is not null
+                  and t.lease_expires_at <= now()
+                  and t.attempt_count >= (t.retry_policy).max_attempts
+                for update skip locked
+            ),
+            finalized_attempts as (
+                update underway.task_attempt ta
+                set state = $3,
+                    updated_at = now(),
+                    completed_at = now(),
+                    error_message = coalesce(
+                        ta.error_message,
+                        'Task lease expired and retry policy was exhausted.'
+                    )
+                from stale_exhausted se
+                where ta.task_queue_name = $1
+                  and ta.task_id = se.id
+                  and ta.attempt_number = se.current_attempt
+                  and ta.state = $2
+            )
+            update underway.task t
+            set state = $3,
+                updated_at = now(),
+                completed_at = now(),
+                lease_expires_at = null
+            from stale_exhausted se
+            where t.task_queue_name = $1
+              and t.id = se.id
+            returning t.id as "id: TaskId"
+            "#,
+            self.name.as_str(),
+            TaskState::InProgress as TaskState,
+            TaskState::Failed as TaskState,
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+
+        Ok(failed_task_ids)
     }
 
     /// Dequeues the next available task.
@@ -806,116 +1017,145 @@ impl<T: Task> Queue<T> {
         // "in-progress".
         let mut tx = self.pool.begin().await?;
 
+        let in_progress_task = self.dequeue_in_tx(&mut tx).await?;
+
+        tx.commit().await?;
+
+        Ok(in_progress_task)
+    }
+
+    pub(crate) async fn dequeue_from_conn(
+        &self,
+        conn: &mut PgConnection,
+    ) -> Result<Option<InProgressTask>> {
+        let mut tx = conn.begin().await?;
+
+        let in_progress_task = self.dequeue_in_tx(&mut tx).await?;
+
+        tx.commit().await?;
+
+        Ok(in_progress_task)
+    }
+
+    async fn dequeue_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<Option<InProgressTask>> {
+        let failed_task_ids = self.fail_stale_exhausted_tasks(tx).await?;
+        if let Some(dlq_name) = &self.dlq_name {
+            for task_id in failed_task_ids {
+                self.move_task_to_dlq(&mut **tx, task_id, dlq_name).await?;
+            }
+        }
+
         let in_progress_task = sqlx::query_as!(
             InProgressTask,
             r#"
             with available_task as (
                 select id
                 from underway.task
-                where task_queue_name = $1
-                  and (
-                      -- Find pending tasks...
-                      state = $2
-                      -- ...Or look for stalled tasks.
-                      or (
-                          state = $3
-                          -- Has heartbeat stalled?
-                          and last_heartbeat_at < now() - heartbeat
-                          -- Are there remaining retries?
-                          and (retry_policy).max_attempts > (
-                              select count(*)
-                              from underway.task_attempt
-                              where task_queue_name = $1
-                                and task_id = id
-                          )
-                      )
-                  )
-                  and created_at + delay <= now()
+              where task_queue_name = $1
+                and (
+                    (
+                        state = $2
+                        and run_at <= now()
+                    )
+                    or (
+                        state = $3
+                        and lease_expires_at is not null
+                        and lease_expires_at <= now()
+                        and attempt_count < (retry_policy).max_attempts
+                    )
+                )
                 order by
                   priority desc,
+                  run_at,
                   created_at,
                   id
                 limit 1
                 for update skip locked
-            )
-            update underway.task t
-            set state = $3,
-                last_attempt_at = now(),
-                last_heartbeat_at = now()
-            from available_task
-            where t.task_queue_name = $1
-              and t.id = available_task.id
-            returning
-                t.id as "id: TaskId",
-                t.task_queue_name as "queue_name",
-                t.input,
-                t.timeout,
-                t.heartbeat,
-                t.retry_policy as "retry_policy: RetryPolicy",
-                t.concurrency_key
-            "#,
-            self.name,
-            TaskState::Pending as TaskState,
-            TaskState::InProgress as TaskState,
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        if let Some(in_progress_task) = &in_progress_task {
-            let task_id = in_progress_task.id;
-            tracing::Span::current().record("task.id", task_id.as_hyphenated().to_string());
-
-            // Update previous in-progress task attempts to mark them as failed.
-            //
-            // This ensures that if a stuck task was selected, we also update
-            // its attempt row.
-            sqlx::query!(
-                r#"
-                update underway.task_attempt
-                set state = $3
-                where task_id = $1
-                  and task_queue_name = $2
-                  and state = $4
-                "#,
-                task_id as TaskId,
-                self.name,
-                TaskState::Failed as TaskState,
-                TaskState::InProgress as TaskState
-            )
-            .execute(&mut *tx)
-            .await?;
-
-            // Insert a new task attempt row
-            sqlx::query!(
-                r#"
-                with next_attempt as (
-                    select coalesce(max(attempt_number) + 1, 1) as attempt_number
-                    from underway.task_attempt
-                    where task_id = $1
-                      and task_queue_name = $2
-                )
+            ),
+            claimed as (
+                update underway.task t
+                set state = $3,
+                    run_at = now(),
+                    last_attempt_at = now(),
+                    last_heartbeat_at = now(),
+                    attempt_count = t.attempt_count + 1,
+                    current_attempt = t.attempt_count + 1,
+                    lease_expires_at = now() + t.heartbeat
+                from available_task
+                where t.task_queue_name = $1
+                  and t.id = available_task.id
+                returning
+                    t.id,
+                    t.task_queue_name,
+                    t.input,
+                    t.timeout,
+                    t.heartbeat,
+                    t.retry_policy,
+                    t.concurrency_key,
+                    t.current_attempt
+            ),
+            finalized_previous_attempt as (
+                update underway.task_attempt ta
+                set state = $4,
+                    updated_at = now(),
+                    completed_at = now(),
+                    error_message = coalesce(
+                        ta.error_message,
+                        'Task lease expired and was reclaimed by another worker.'
+                    )
+                from claimed c
+                where c.current_attempt > 1
+                  and ta.task_id = c.id
+                  and ta.task_queue_name = c.task_queue_name
+                  and ta.attempt_number = c.current_attempt - 1
+                  and ta.state = $3
+            ),
+            upsert_current_attempt as (
                 insert into underway.task_attempt (
                     task_id,
                     task_queue_name,
                     state,
                     attempt_number
                 )
-                values (
-                    $1,
-                    $2,
+                select
+                    c.id,
+                    c.task_queue_name,
                     $3,
-                    (select attempt_number from next_attempt)
-                )
-                "#,
-                task_id as TaskId,
-                self.name,
-                TaskState::InProgress as TaskState
+                    c.current_attempt
+                from claimed c
+                on conflict (task_queue_name, task_id, attempt_number)
+                do update
+                set state = excluded.state,
+                    error_message = null,
+                    started_at = now(),
+                    updated_at = now(),
+                    completed_at = null
             )
-            .execute(&mut *tx)
-            .await?;
-        }
+            select
+                c.id as "id: TaskId",
+                c.task_queue_name as "queue_name",
+                c.input,
+                c.timeout,
+                c.heartbeat,
+                c.retry_policy as "retry_policy: RetryPolicy",
+                c.concurrency_key,
+                c.current_attempt as "attempt_number!"
+            from claimed c
+            "#,
+            self.name,
+            TaskState::Pending as TaskState,
+            TaskState::InProgress as TaskState,
+            TaskState::Failed as TaskState,
+        )
+        .fetch_optional(&mut **tx)
+        .await?;
 
-        tx.commit().await?;
+        if let Some(task) = &in_progress_task {
+            tracing::Span::current().record("task.id", task.id.as_hyphenated().to_string());
+        }
 
         Ok(in_progress_task)
     }
@@ -996,6 +1236,24 @@ impl<T: Task> Queue<T> {
     {
         let input_value = serde_json::to_value(input)?;
 
+        self.schedule_value(executor, zoned_schedule, input_value)
+            .await
+    }
+
+    #[instrument(
+        skip(self, executor, zoned_schedule, input_value),
+        fields(queue.name = self.name),
+        err
+    )]
+    pub(crate) async fn schedule_value<'a, E>(
+        &self,
+        executor: E,
+        zoned_schedule: &ZonedSchedule,
+        input_value: serde_json::Value,
+    ) -> Result
+    where
+        E: PgExecutor<'a>,
+    {
         sqlx::query!(
             r#"
             insert into underway.task_schedule (
@@ -1149,19 +1407,31 @@ impl<T: Task> Queue<T> {
     where
         E: PgExecutor<'a>,
     {
-        let result = sqlx::query!(
+        let moved = sqlx::query_scalar!(
             r#"
-            update underway.task
-            set task_queue_name = $2
-            where id = $1
+            with moved_task as (
+                update underway.task
+                set task_queue_name = $2
+                where id = $1
+                  and task_queue_name = $3
+                returning id
+            ),
+            moved_attempts as (
+                update underway.task_attempt
+                set task_queue_name = $2
+                where task_id = $1
+                  and task_queue_name = $3
+            )
+            select exists(select 1 from moved_task) as "moved!"
             "#,
             task_id as TaskId,
-            dlq_name
+            dlq_name,
+            self.name.as_str()
         )
-        .execute(executor)
+        .fetch_one(executor)
         .await?;
 
-        if result.rows_affected() == 0 {
+        if !moved {
             return Err(Error::TaskNotFound(task_id));
         }
 
@@ -1188,6 +1458,7 @@ pub struct InProgressTask {
     pub(crate) heartbeat: sqlx::postgres::types::PgInterval,
     pub(crate) retry_policy: RetryPolicy,
     pub(crate) concurrency_key: Option<String>,
+    pub(crate) attempt_number: i32,
 }
 
 impl InProgressTask {
@@ -1201,18 +1472,14 @@ impl InProgressTask {
                 completed_at = now()
             where task_id = $1
               and task_queue_name = $2
-              and attempt_number = (
-                  select attempt_number
-                  from underway.task_attempt
-                  where task_id = $1
-                    and task_queue_name = $2
-                  order by attempt_number desc
-                  limit 1
-              )
+              and attempt_number = $4
+              and state = $5
             "#,
             self.id as TaskId,
             self.queue_name,
-            TaskState::Succeeded as TaskState
+            TaskState::Succeeded as TaskState,
+            self.attempt_number,
+            TaskState::InProgress as TaskState,
         )
         .execute(&mut *conn)
         .await?;
@@ -1227,11 +1494,71 @@ impl InProgressTask {
             update underway.task
             set state = $2,
                 updated_at = now(),
-                completed_at = now()
+                completed_at = now(),
+                lease_expires_at = null
             where id = $1
+              and task_queue_name = $3
+              and state = $5
+              and current_attempt = $4
             "#,
             self.id as TaskId,
-            TaskState::Succeeded as TaskState
+            TaskState::Succeeded as TaskState,
+            self.queue_name,
+            self.attempt_number,
+            TaskState::InProgress as TaskState,
+        )
+        .execute(&mut *conn)
+        .await?;
+
+        if result.rows_affected() == 0 {
+            return Err(Error::TaskNotFound(self.id));
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn mark_waiting(&self, conn: &mut PgConnection) -> Result {
+        // Update the task attempt row.
+        let result = sqlx::query!(
+            r#"
+            update underway.task_attempt
+            set state = $3,
+                updated_at = now()
+            where task_id = $1
+              and task_queue_name = $2
+              and attempt_number = $4
+              and state = $5
+            "#,
+            self.id as TaskId,
+            self.queue_name,
+            TaskState::Waiting as TaskState,
+            self.attempt_number,
+            TaskState::InProgress as TaskState,
+        )
+        .execute(&mut *conn)
+        .await?;
+
+        if result.rows_affected() == 0 {
+            return Err(Error::TaskNotFound(self.id));
+        }
+
+        // Update the task row.
+        let result = sqlx::query!(
+            r#"
+            update underway.task
+            set state = $2,
+                updated_at = now(),
+                lease_expires_at = null
+            where id = $1
+              and task_queue_name = $3
+              and state = $5
+              and current_attempt = $4
+            "#,
+            self.id as TaskId,
+            TaskState::Waiting as TaskState,
+            self.queue_name,
+            self.attempt_number,
+            TaskState::InProgress as TaskState,
         )
         .execute(&mut *conn)
         .await?;
@@ -1255,20 +1582,14 @@ impl InProgressTask {
                 completed_at = now()
             where task_id = $1
               and task_queue_name = $2
-              and attempt_number = (
-                  select attempt_number
-                  from underway.task_attempt
-                  where task_id = $1
-                    and task_queue_name = $2
-                    and state < $4
-                  order by attempt_number desc
-                  limit 1
-              )
+              and attempt_number = $5
+              and state < $4
             "#,
             self.id as TaskId,
             self.queue_name,
             TaskState::Cancelled as TaskState,
-            TaskState::Succeeded as TaskState
+            TaskState::Succeeded as TaskState,
+            self.attempt_number
         )
         .execute(&mut *conn)
         .await?;
@@ -1279,12 +1600,21 @@ impl InProgressTask {
             update underway.task
             set state = $2,
                 updated_at = now(),
-                completed_at = now()
-            where id = $1 and state < $3
+                completed_at = now(),
+                lease_expires_at = null
+            where id = $1
+              and task_queue_name = $4
+              and state < $3
+              and (
+                  $5 = 0
+                  or current_attempt = $5
+              )
             "#,
             self.id as TaskId,
             TaskState::Cancelled as TaskState,
-            TaskState::Succeeded as TaskState
+            TaskState::Succeeded as TaskState,
+            self.queue_name,
+            self.attempt_number
         )
         .execute(&mut *conn)
         .await?;
@@ -1310,18 +1640,15 @@ impl InProgressTask {
                 completed_at = now()
             where task_id = $1
               and task_queue_name = $2
-              and attempt_number = (
-                  select attempt_number
-                  from underway.task_attempt
-                  where task_id = $1
-                    and task_queue_name = $2
-                  order by attempt_number desc
-                  limit 1
-              )
+              and attempt_number = $4
+              and state in ($5, $6)
             "#,
             self.id as TaskId,
             self.queue_name,
-            TaskState::Failed as TaskState
+            TaskState::Failed as TaskState,
+            self.attempt_number,
+            TaskState::InProgress as TaskState,
+            TaskState::Failed as TaskState,
         )
         .execute(&mut *conn)
         .await?;
@@ -1335,12 +1662,21 @@ impl InProgressTask {
             update underway.task
             set state = $3,
                 delay = $2,
-                updated_at = now()
+                run_at = now() + $2,
+                last_attempt_at = now(),
+                updated_at = now(),
+                lease_expires_at = null
             where id = $1
+              and task_queue_name = $4
+              and state = $6
+              and current_attempt = $5
             "#,
             self.id as TaskId,
-            StdDuration::try_from(delay)? as _,
-            TaskState::Pending as TaskState
+            crate::duration::span_to_duration(delay)? as _,
+            TaskState::Pending as TaskState,
+            self.queue_name,
+            self.attempt_number,
+            TaskState::InProgress as TaskState,
         )
         .execute(&mut *conn)
         .await?;
@@ -1365,19 +1701,15 @@ impl InProgressTask {
                 error_message = $4
             where task_id = $1
               and task_queue_name = $2
-              and attempt_number = (
-                  select attempt_number
-                  from underway.task_attempt
-                  where task_id = $1
-                    and task_queue_name = $2
-                  order by attempt_number desc
-                  limit 1
-              )
+              and attempt_number = $5
+              and state = $6
             "#,
             self.id as TaskId,
             self.queue_name,
             TaskState::Failed as TaskState,
             error.to_string(),
+            self.attempt_number,
+            TaskState::InProgress as TaskState,
         )
         .execute(&mut *conn)
         .await?;
@@ -1392,9 +1724,13 @@ impl InProgressTask {
             set updated_at = now()
             where id = $1
               and task_queue_name = $2
+              and state = $4
+              and current_attempt = $3
             "#,
             self.id as TaskId,
             self.queue_name,
+            self.attempt_number,
+            TaskState::InProgress as TaskState,
         )
         .execute(&mut *conn)
         .await?;
@@ -1416,18 +1752,15 @@ impl InProgressTask {
                 completed_at = now()
             where task_id = $1
               and task_queue_name = $2
-              and attempt_number = (
-                  select attempt_number
-                  from underway.task_attempt
-                  where task_id = $1
-                    and task_queue_name = $2
-                  order by attempt_number desc
-                  limit 1
-              )
+              and attempt_number = $4
+              and state in ($5, $6)
             "#,
             self.id as TaskId,
             self.queue_name,
-            TaskState::Failed as TaskState
+            TaskState::Failed as TaskState,
+            self.attempt_number,
+            TaskState::InProgress as TaskState,
+            TaskState::Failed as TaskState,
         )
         .execute(&mut *conn)
         .await?;
@@ -1442,11 +1775,18 @@ impl InProgressTask {
             update underway.task
             set state = $2,
                 updated_at = now(),
-                completed_at = now()
+                completed_at = now(),
+                lease_expires_at = null
             where id = $1
+              and task_queue_name = $3
+              and state = $5
+              and current_attempt = $4
             "#,
             self.id as TaskId,
-            TaskState::Failed as TaskState
+            TaskState::Failed as TaskState,
+            self.queue_name,
+            self.attempt_number,
+            TaskState::InProgress as TaskState,
         )
         .execute(&mut *conn)
         .await?;
@@ -1458,6 +1798,7 @@ impl InProgressTask {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn retry_count<'a, E>(&self, executor: E) -> Result<i32>
     where
         E: PgExecutor<'a>,
@@ -1486,12 +1827,17 @@ impl InProgressTask {
             r#"
             update underway.task
             set updated_at = now(),
-                last_heartbeat_at = now()
+                last_heartbeat_at = now(),
+                lease_expires_at = now() + heartbeat
             where id = $1
               and task_queue_name = $2
+              and current_attempt = $3
+              and state = $4
             "#,
             self.id as TaskId,
-            self.queue_name
+            self.queue_name,
+            self.attempt_number,
+            TaskState::InProgress as TaskState
         )
         .execute(executor)
         .await?;
@@ -1555,7 +1901,7 @@ where
 ///
 /// - The database operation fails during deletion.
 pub async fn run_deletion_every(pool: &PgPool, period: Span) -> Result {
-    let mut interval = tokio::time::interval(period.try_into()?);
+    let mut interval = tokio::time::interval(crate::duration::span_to_duration(period)?);
     interval.tick().await;
     loop {
         delete_expired(pool).await?;
@@ -1834,6 +2180,71 @@ pub(crate) fn shutdown_channel() -> &'static str {
     SHUTDOWN_CHANNEL.get_or_init(|| format!("underway_shutdown_{}", Uuid::new_v4()))
 }
 
+/// Retry an operation with exponential backoff.
+///
+/// This function encapsulates the retry logic with exponential backoff,
+/// including error logging and delay calculation. It will keep retrying
+/// until the operation succeeds.
+///
+/// # Arguments
+///
+/// * `backoff_policy` - The retry policy defining backoff behavior
+/// * `operation` - The async operation to retry, receives the current retry
+///   count
+/// * `operation_name` - A descriptive name for logging purposes
+pub(crate) async fn retry_with_backoff<F, Fut, T>(
+    backoff_policy: &RetryPolicy,
+    operation: F,
+    operation_name: &str,
+) -> std::result::Result<T, Error>
+where
+    F: Fn(i32) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, sqlx::Error>>,
+{
+    let mut retry_count: i32 = 1;
+
+    loop {
+        let backoff_span = backoff_policy.calculate_delay(retry_count);
+        let backoff = crate::duration::span_to_duration(backoff_span)?;
+
+        match operation(retry_count).await {
+            Ok(result) => return Ok(result),
+            Err(err) => {
+                tracing::error!(
+                    %err,
+                    backoff_secs = backoff.as_secs(),
+                    attempt = retry_count,
+                    "Failed to {}, retrying after backoff",
+                    operation_name
+                );
+                tokio::time::sleep(backoff).await;
+                retry_count = retry_count.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// Connect a single PostgreSQL listener subscribed to multiple channels.
+pub(crate) async fn connect_listener_with_retry(
+    pool: &PgPool,
+    channels: &[&str],
+    backoff_policy: &RetryPolicy,
+) -> std::result::Result<sqlx::postgres::PgListener, Error> {
+    retry_with_backoff(
+        backoff_policy,
+        |_| async {
+            let mut listener = sqlx::postgres::PgListener::connect_with(pool).await?;
+            for channel in channels {
+                listener.listen(channel).await?;
+            }
+
+            Ok(listener)
+        },
+        "connect PostgreSQL listener",
+    )
+    .await
+}
+
 /// Initiates a graceful shutdown by sending a `NOTIFY` to the
 /// `underway_shutdown` channel via the `pg_notify` function.
 ///
@@ -1859,6 +2270,7 @@ where
 mod tests {
     use std::{collections::HashSet, path::PathBuf};
 
+    use serde::{Deserialize, Serialize};
     use serde_json::json;
     use sqlx::{Postgres, Transaction};
 
@@ -2107,7 +2519,8 @@ mod tests {
 
         // Ensure the TTL was set
         assert_eq!(
-            pg_interval_to_span(&in_progress_task.ttl).compare(15.days())?,
+            pg_interval_to_span(&in_progress_task.ttl)
+                .compare((15.days(), jiff::SpanRelativeTo::days_are_24_hours()))?,
             std::cmp::Ordering::Equal
         );
 
@@ -2163,9 +2576,9 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn enqueue_multi_with_delay(pool: PgPool) -> sqlx::Result<(), Error> {
+    async fn enqueue_many_with_delay(pool: PgPool) -> sqlx::Result<(), Error> {
         let queue = Queue::builder()
-            .name("test_enqueue_multi")
+            .name("test_enqueue_many")
             .pool(pool.clone())
             .build()
             .await?;
@@ -2188,11 +2601,11 @@ mod tests {
                 1.hour()
             }
         }
-        let tasks_number = queue
-            .enqueue_multi(&pool, &MyDelayedTask, &[(), (), ()])
+        let task_ids = queue
+            .enqueue_many(&pool, &MyDelayedTask, &[(), (), ()])
             .await?;
 
-        assert_eq!(3, tasks_number);
+        assert_eq!(3, task_ids.len());
 
         let scheduled_tasks = sqlx::query!(
             r#"
@@ -2210,6 +2623,90 @@ mod tests {
             pg_interval_to_span(&scheduled_tasks[0].delay).compare(1.hour())?,
             std::cmp::Ordering::Equal
         );
+
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn enqueue_many_with_mixed_config(pool: PgPool) -> sqlx::Result<(), Error> {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        struct Input {
+            delay_seconds: i64,
+            priority: i32,
+        }
+
+        let queue = Queue::builder()
+            .name("test_enqueue_many_mixed_config")
+            .pool(pool.clone())
+            .build()
+            .await?;
+
+        struct MyConfigTask;
+
+        impl Task for MyConfigTask {
+            type Input = Input;
+            type Output = ();
+
+            async fn execute(
+                &self,
+                _tx: Transaction<'_, Postgres>,
+                _input: Self::Input,
+            ) -> TaskResult<Self::Output> {
+                Ok(())
+            }
+
+            fn delay_for(&self, input: &Self::Input) -> Span {
+                input.delay_seconds.seconds()
+            }
+
+            fn priority_for(&self, input: &Self::Input) -> i32 {
+                input.priority
+            }
+        }
+
+        let inputs = [
+            Input {
+                delay_seconds: 1,
+                priority: 1,
+            },
+            Input {
+                delay_seconds: 5,
+                priority: 2,
+            },
+            Input {
+                delay_seconds: 10,
+                priority: 3,
+            },
+        ];
+
+        let task_ids = queue.enqueue_many(&pool, &MyConfigTask, &inputs).await?;
+
+        assert_eq!(task_ids.len(), inputs.len());
+
+        let scheduled_tasks = sqlx::query!(
+            r#"
+            select input, delay, priority
+            from underway.task
+            where task_queue_name = $1
+            "#,
+            queue.name
+        )
+        .fetch_all(&pool)
+        .await?;
+
+        assert_eq!(scheduled_tasks.len(), inputs.len());
+
+        for task in scheduled_tasks {
+            let input: Input = serde_json::from_value(task.input)?;
+
+            assert_eq!(task.priority, input.priority);
+            assert_eq!(
+                pg_interval_to_span(&task.delay)
+                    .compare(input.delay_seconds.seconds())
+                    .expect("Delay span should compare"),
+                std::cmp::Ordering::Equal
+            );
+        }
 
         Ok(())
     }
@@ -2617,6 +3114,48 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn retry_delay_is_respected(pool: PgPool) -> sqlx::Result<(), Error> {
+        let queue = Queue::builder()
+            .name("retry_delay_is_respected")
+            .pool(pool.clone())
+            .build()
+            .await?;
+
+        let task_id = queue.enqueue(&pool, &TestTask, &json!("{}")).await?;
+
+        let mut conn = pool.acquire().await?;
+        let in_progress_task = queue.dequeue().await?.expect("A task should be dequeued");
+
+        let delay = 30.minutes();
+        in_progress_task.retry_after(&mut conn, delay).await?;
+
+        assert!(
+            queue.dequeue().await?.is_none(),
+            "Task should not be eligible until retry delay elapses"
+        );
+
+        sqlx::query!(
+            r#"
+            update underway.task
+            set last_attempt_at = now() - interval '2 hours',
+                run_at = now() - interval '2 hours'
+            where task_queue_name = $1 and id = $2
+            "#,
+            queue.name.as_str(),
+            task_id as TaskId
+        )
+        .execute(&pool)
+        .await?;
+
+        assert!(
+            queue.dequeue().await?.is_some(),
+            "Task should be eligible after retry delay elapses"
+        );
+
+        Ok(())
+    }
+
+    #[sqlx::test]
     async fn mark_task_cancelled(pool: PgPool) -> sqlx::Result<(), Error> {
         let queue = Queue::builder()
             .name("test_cancel")
@@ -2782,6 +3321,11 @@ mod tests {
         // Enqueue a task
         let task_id = queue.enqueue(&pool, &task, &input).await?;
 
+        // Create an attempt row and fail it.
+        let mut conn = pool.acquire().await?;
+        let in_progress_task = queue.dequeue().await?.expect("A task should be dequeued");
+        in_progress_task.mark_failed(&mut conn).await?;
+
         // Move the task to DLQ
         queue.move_task_to_dlq(&pool, task_id, "test_dlq").await?;
 
@@ -2797,6 +3341,22 @@ mod tests {
 
         assert!(task_row.is_some());
         assert_eq!(task_row.unwrap().task_queue_name, "test_dlq");
+
+        // Attempt rows should move as well.
+        let attempt_queue_name = sqlx::query_scalar!(
+            r#"
+            select task_queue_name
+            from underway.task_attempt
+            where task_id = $1
+            order by attempt_number desc
+            limit 1
+            "#,
+            task_id as TaskId,
+        )
+        .fetch_one(&pool)
+        .await?;
+
+        assert_eq!(attempt_queue_name, "test_dlq");
 
         Ok(())
     }
@@ -3309,7 +3869,8 @@ mod tests {
         sqlx::query!(
             r#"
             update underway.task
-            set last_heartbeat_at = now() - interval '30 seconds'
+            set last_heartbeat_at = now() - interval '30 seconds',
+                lease_expires_at = now() - interval '30 seconds'
             where id = $1
             "#,
             task_id as TaskId
@@ -3336,6 +3897,330 @@ mod tests {
         .await?;
 
         assert_eq!(attempt_rows.len(), 1);
+
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn stale_exhausted_task_is_terminalized(pool: PgPool) -> sqlx::Result<(), Error> {
+        struct SingleAttemptTask;
+
+        impl Task for SingleAttemptTask {
+            type Input = serde_json::Value;
+            type Output = ();
+
+            async fn execute(
+                &self,
+                _: Transaction<'_, Postgres>,
+                _: Self::Input,
+            ) -> TaskResult<Self::Output> {
+                Ok(())
+            }
+
+            fn retry_policy(&self) -> RetryPolicy {
+                RetryPolicy::builder().max_attempts(1).build()
+            }
+        }
+
+        let queue = Queue::builder()
+            .name("stale_exhausted_task_is_terminalized")
+            .pool(pool.clone())
+            .build()
+            .await?;
+
+        let task_id = queue.enqueue(&pool, &SingleAttemptTask, &json!({})).await?;
+
+        assert!(
+            queue.dequeue().await?.is_some(),
+            "A task should be dequeued"
+        );
+
+        sqlx::query!(
+            r#"
+            update underway.task
+            set last_heartbeat_at = now() - interval '2 hours',
+                lease_expires_at = now() - interval '2 hours'
+            where id = $1
+              and task_queue_name = $2
+            "#,
+            task_id as TaskId,
+            queue.name.as_str(),
+        )
+        .execute(&pool)
+        .await?;
+
+        assert!(
+            queue.dequeue().await?.is_none(),
+            "Stale exhausted task should not be reclaimed for execution"
+        );
+
+        let task_state = sqlx::query_scalar!(
+            r#"
+            select state as "state: TaskState"
+            from underway.task
+            where id = $1
+              and task_queue_name = $2
+            "#,
+            task_id as TaskId,
+            queue.name.as_str(),
+        )
+        .fetch_one(&pool)
+        .await?;
+
+        assert_eq!(task_state, TaskState::Failed);
+
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn stale_exhausted_task_moves_to_dlq(pool: PgPool) -> sqlx::Result<(), Error> {
+        struct SingleAttemptTask;
+
+        impl Task for SingleAttemptTask {
+            type Input = serde_json::Value;
+            type Output = ();
+
+            async fn execute(
+                &self,
+                _: Transaction<'_, Postgres>,
+                _: Self::Input,
+            ) -> TaskResult<Self::Output> {
+                Ok(())
+            }
+
+            fn retry_policy(&self) -> RetryPolicy {
+                RetryPolicy::builder().max_attempts(1).build()
+            }
+        }
+
+        let queue = Queue::builder()
+            .name("stale_exhausted_task_moves_to_dlq")
+            .dead_letter_queue("stale_exhausted_task_moves_to_dlq_dlq")
+            .pool(pool.clone())
+            .build()
+            .await?;
+
+        let task_id = queue.enqueue(&pool, &SingleAttemptTask, &json!({})).await?;
+
+        assert!(
+            queue.dequeue().await?.is_some(),
+            "A task should be dequeued"
+        );
+
+        sqlx::query!(
+            r#"
+            update underway.task
+            set last_heartbeat_at = now() - interval '2 hours',
+                lease_expires_at = now() - interval '2 hours'
+            where id = $1
+              and task_queue_name = $2
+            "#,
+            task_id as TaskId,
+            queue.name.as_str(),
+        )
+        .execute(&pool)
+        .await?;
+
+        assert!(
+            queue.dequeue().await?.is_none(),
+            "Stale exhausted task should be terminalized, not executed"
+        );
+
+        let task_row = sqlx::query!(
+            r#"
+            select
+              task_queue_name,
+              state as "state: TaskState"
+            from underway.task
+            where id = $1
+            "#,
+            task_id as TaskId,
+        )
+        .fetch_one(&pool)
+        .await?;
+
+        assert_eq!(
+            task_row.task_queue_name,
+            "stale_exhausted_task_moves_to_dlq_dlq"
+        );
+        assert_eq!(task_row.state, TaskState::Failed);
+
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn stale_terminalization_fences_late_mark_succeeded(
+        pool: PgPool,
+    ) -> sqlx::Result<(), Error> {
+        struct SingleAttemptTask;
+
+        impl Task for SingleAttemptTask {
+            type Input = serde_json::Value;
+            type Output = ();
+
+            async fn execute(
+                &self,
+                _: Transaction<'_, Postgres>,
+                _: Self::Input,
+            ) -> TaskResult<Self::Output> {
+                Ok(())
+            }
+
+            fn retry_policy(&self) -> RetryPolicy {
+                RetryPolicy::builder().max_attempts(1).build()
+            }
+        }
+
+        let queue = Queue::builder()
+            .name("stale_terminalization_fences_late_mark_succeeded")
+            .pool(pool.clone())
+            .build()
+            .await?;
+
+        let task_id = queue.enqueue(&pool, &SingleAttemptTask, &json!({})).await?;
+
+        let in_progress_task = queue.dequeue().await?.expect("A task should be dequeued");
+
+        sqlx::query!(
+            r#"
+            update underway.task
+            set last_heartbeat_at = now() - interval '2 hours',
+                lease_expires_at = now() - interval '2 hours'
+            where id = $1
+              and task_queue_name = $2
+            "#,
+            task_id as TaskId,
+            queue.name.as_str(),
+        )
+        .execute(&pool)
+        .await?;
+
+        assert!(
+            queue.dequeue().await?.is_none(),
+            "Stale exhausted task should be terminalized before dequeue"
+        );
+
+        let mut conn = pool.acquire().await?;
+        let stale_result = in_progress_task.mark_succeeded(&mut conn).await;
+
+        assert!(matches!(stale_result, Err(Error::TaskNotFound(_))));
+
+        let task_state = sqlx::query_scalar!(
+            r#"
+            select state as "state: TaskState"
+            from underway.task
+            where id = $1
+              and task_queue_name = $2
+            "#,
+            task_id as TaskId,
+            queue.name.as_str(),
+        )
+        .fetch_one(&pool)
+        .await?;
+
+        assert_eq!(task_state, TaskState::Failed);
+
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn task_row_update_fenced_after_reclaim(pool: PgPool) -> sqlx::Result<(), Error> {
+        let queue = Queue::builder()
+            .name("task_row_update_fenced_after_reclaim")
+            .pool(pool.clone())
+            .build()
+            .await?;
+
+        let task_id = queue.enqueue(&pool, &TestTask, &json!({})).await?;
+
+        let in_progress_task = queue.dequeue().await?.expect("A task should be dequeued");
+
+        let attempt_update = sqlx::query!(
+            r#"
+            update underway.task_attempt
+            set state = $3,
+                updated_at = now(),
+                completed_at = now()
+            where task_id = $1
+              and task_queue_name = $2
+              and attempt_number = $4
+              and attempt_number = (
+                  select max(attempt_number)
+                  from underway.task_attempt
+                  where task_id = $1
+                    and task_queue_name = $2
+              )
+            "#,
+            task_id as TaskId,
+            queue.name.as_str(),
+            TaskState::Succeeded as TaskState,
+            in_progress_task.attempt_number
+        )
+        .execute(&pool)
+        .await?;
+
+        assert_eq!(attempt_update.rows_affected(), 1);
+
+        sqlx::query!(
+            r#"
+            update underway.task
+            set last_heartbeat_at = now() - interval '1 minute',
+                lease_expires_at = now() - interval '1 minute'
+            where id = $1
+              and task_queue_name = $2
+            "#,
+            task_id as TaskId,
+            queue.name.as_str()
+        )
+        .execute(&pool)
+        .await?;
+
+        let reclaimed_task = queue
+            .dequeue()
+            .await?
+            .expect("A stale task should be dequeued");
+
+        assert!(reclaimed_task.attempt_number > in_progress_task.attempt_number);
+
+        let task_update = sqlx::query!(
+            r#"
+            update underway.task
+            set state = $2,
+                updated_at = now(),
+                completed_at = now()
+            where id = $1
+              and task_queue_name = $3
+              and $4 = (
+                  select max(attempt_number)
+                  from underway.task_attempt
+                  where task_id = $1
+                    and task_queue_name = $3
+              )
+            "#,
+            task_id as TaskId,
+            TaskState::Succeeded as TaskState,
+            queue.name.as_str(),
+            in_progress_task.attempt_number
+        )
+        .execute(&pool)
+        .await?;
+
+        assert_eq!(task_update.rows_affected(), 0);
+
+        let task_state = sqlx::query_scalar!(
+            r#"
+            select state as "state: TaskState"
+            from underway.task
+            where id = $1
+              and task_queue_name = $2
+            "#,
+            task_id as TaskId,
+            queue.name.as_str()
+        )
+        .fetch_one(&pool)
+        .await?;
+
+        assert_eq!(task_state, TaskState::InProgress);
 
         Ok(())
     }

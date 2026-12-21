@@ -19,9 +19,9 @@
 //!
 //! # Running workers
 //!
-//! Oftentimes you'll define [a job](crate::job) and use its methods to run a
-//! worker. However, workers can be manually constructed and only require a
-//! queue and task:
+//! Oftentimes you'll define [a workflow](crate::workflow) and use its methods
+//! to run a worker. However, workers can be manually constructed and only
+//! require a queue and task:
 //!
 //! ```rust,no_run
 //! # use tokio::runtime::Runtime;
@@ -129,7 +129,7 @@ use std::{sync::Arc, time::Duration};
 use jiff::{Span, ToSpan};
 use serde::Deserialize;
 use sqlx::{
-    postgres::{types::PgInterval, PgListener, PgNotification},
+    postgres::{types::PgInterval, PgNotification},
     Acquire, PgConnection,
 };
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -137,7 +137,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
 use crate::{
-    queue::{shutdown_channel, Error as QueueError, InProgressTask, Queue},
+    queue::{
+        connect_listener_with_retry, shutdown_channel, Error as QueueError, InProgressTask, Queue,
+    },
     task::{Error as TaskError, RetryCount, RetryPolicy, Task, TaskId},
 };
 pub(crate) type Result<T = ()> = std::result::Result<T, Error>;
@@ -177,6 +179,9 @@ pub struct Worker<T: Task> {
     // will be allowed.
     concurrency_limit: usize,
 
+    // Backoff policy for reconnecting when PostgreSQL connection is lost.
+    reconnect_backoff: RetryPolicy,
+
     // When this token is cancelled the queue has been shutdown.
     shutdown_token: CancellationToken,
 }
@@ -187,6 +192,7 @@ impl<T: Task> Clone for Worker<T> {
             queue: Arc::clone(&self.queue),
             task: Arc::clone(&self.task),
             concurrency_limit: self.concurrency_limit,
+            reconnect_backoff: self.reconnect_backoff,
             shutdown_token: self.shutdown_token.clone(),
         }
     }
@@ -244,6 +250,7 @@ impl<T: Task + Sync> Worker<T> {
             queue,
             task,
             concurrency_limit: num_cpus::get(),
+            reconnect_backoff: RetryPolicy::default(),
             shutdown_token: CancellationToken::new(),
         }
     }
@@ -343,6 +350,71 @@ impl<T: Task + Sync> Worker<T> {
     /// ```
     pub fn set_shutdown_token(&mut self, shutdown_token: CancellationToken) {
         self.shutdown_token = shutdown_token;
+    }
+
+    /// Sets the backoff policy for PostgreSQL reconnection attempts.
+    ///
+    /// This policy controls the exponential backoff behavior when the
+    /// worker's PostgreSQL listener connection is lost and needs to
+    /// reconnect. This helps avoid overwhelming the database during
+    /// connection issues.
+    ///
+    /// Defaults to 1 second initial interval, 60 second max interval, 2.0
+    /// coefficient and 0.5 jitter_factor.
+    ///
+    /// **Note**: The `max_attempts` field is ignored for reconnection - the
+    /// worker will keep retrying until successful or until shutdown.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// # use sqlx::{PgPool, Transaction, Postgres};
+    /// # use underway::{Task, task::Result as TaskResult, Queue, Worker};
+    /// use underway::task::RetryPolicy;
+    ///
+    /// # struct ExampleTask;
+    /// # impl Task for ExampleTask {
+    /// #     type Input = ();
+    /// #     type Output = ();
+    /// #     async fn execute(
+    /// #         &self,
+    /// #         _: Transaction<'_, Postgres>,
+    /// #         _: Self::Input,
+    /// #     ) -> TaskResult<Self::Output> {
+    /// #         Ok(())
+    /// #     }
+    /// # }
+    /// # use tokio::runtime::Runtime;
+    /// # fn main() {
+    /// # let rt = Runtime::new().unwrap();
+    /// # rt.block_on(async {
+    /// # let pool = PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+    /// # let queue = Queue::builder()
+    /// #    .name("example")
+    /// #    .pool(pool.clone())
+    /// #    .build()
+    /// #    .await?;
+    /// # let task = ExampleTask;
+    /// # let mut worker = Worker::new(queue.into(), task);
+    /// # /*
+    /// let mut worker = { /* A `Worker`. */ };
+    /// # */
+    /// #
+    ///
+    /// // Set a custom backoff policy for reconnection.
+    /// let backoff = RetryPolicy::builder()
+    ///     .initial_interval_ms(2_000) // 2 seconds
+    ///     .max_interval_ms(60_000) // 1 minute
+    ///     .backoff_coefficient(2.5)
+    ///     .jitter_factor(0.5)
+    ///     .build();
+    /// worker.set_reconnect_backoff(backoff);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # });
+    /// # }
+    /// ```
+    pub fn set_reconnect_backoff(&mut self, backoff: RetryPolicy) {
+        self.reconnect_backoff = backoff;
     }
 
     /// Cancels the shutdown token and begins a graceful shutdown of in-progress
@@ -505,69 +577,70 @@ impl<T: Task + Sync> Worker<T> {
     /// ```
     #[instrument(skip(self), fields(queue.name = self.queue.name), err)]
     pub async fn run_every(&self, period: Span) -> Result {
-        let mut polling_interval = tokio::time::interval(period.try_into()?);
-
-        // Set up a listener for shutdown notifications
-        let mut shutdown_listener = PgListener::connect_with(&self.queue.pool).await?;
+        let mut polling_interval =
+            tokio::time::interval(crate::duration::span_to_duration(period)?);
         let chan = shutdown_channel();
-        shutdown_listener.listen(chan).await?;
-
-        // Set up a listener for task change notifications
-        let mut task_change_listener = PgListener::connect_with(&self.queue.pool).await?;
-        task_change_listener.listen("task_change").await?;
-
         let concurrency_limit = Arc::new(Semaphore::new(self.concurrency_limit));
         let mut processing_tasks = JoinSet::new();
 
-        loop {
-            tokio::select! {
-                // Reap completed processing tasks so the JoinSet doesn't grow
-                // unbounded: a finished task's allocation is held until it is joined.
-                Some(completed) = processing_tasks.join_next(), if !processing_tasks.is_empty() => {
-                    if let Err(err) = completed {
-                        tracing::error!(%err, "A processing task failed");
+        // Outer loop: handle reconnection logic
+        'reconnect: loop {
+            // Connect to PostgreSQL listeners with retry logic
+            let mut listener = connect_listener_with_retry(
+                &self.queue.pool,
+                &[chan, "task_change"],
+                &self.reconnect_backoff,
+            )
+            .await?;
+
+            tracing::info!("PostgreSQL listeners connected successfully");
+
+            // Inner loop: handle normal events
+            loop {
+                tokio::select! {
+                    // Reap completed processing tasks so JoinSet doesn't grow unbounded.
+                    Some(completed) = processing_tasks.join_next(), if !processing_tasks.is_empty() => {
+                        if let Err(err) = completed {
+                            tracing::error!(%err, "A processing task failed");
+                        }
+
+                        reap_completed(&mut processing_tasks);
                     }
 
-                    reap_completed(&mut processing_tasks);
-                }
+                    _ = self.shutdown_token.cancelled() => {
+                        self.handle_shutdown(&mut processing_tasks).await?;
+                        return Ok(());
+                    }
 
-                notify_shutdown = shutdown_listener.recv() => {
-                    match notify_shutdown {
-                        Ok(_) => {
-                            self.shutdown_token.cancel();
-                        },
-
-                        Err(err) => {
-                            tracing::error!(%err, "Postgres shutdown notification error");
+                    notification = listener.recv() => {
+                        match notification {
+                            Ok(notification) => {
+                                match notification.channel() {
+                                    channel if channel == chan => {
+                                        self.shutdown_token.cancel();
+                                    }
+                                    "task_change" => {
+                                        self.handle_task_change(notification, concurrency_limit.clone(), &mut processing_tasks).await?;
+                                    }
+                                    channel => {
+                                        tracing::trace!(%channel, "Ignoring notification on unexpected channel");
+                                    }
+                                }
+                            },
+                            Err(err) => {
+                                tracing::warn!(%err, "Listener connection lost, reconnecting");
+                                continue 'reconnect;
+                            }
                         }
                     }
-                }
 
-                _ = self.shutdown_token.cancelled() => {
-                    self.handle_shutdown(&mut processing_tasks).await?;
-                    break
-                }
-
-                // Listen for new pending tasks.
-                notify_task_change = task_change_listener.recv() => {
-                    match notify_task_change {
-                        Ok(task_change) => self.handle_task_change(task_change, concurrency_limit.clone(), &mut processing_tasks).await?,
-
-                        Err(err) => {
-                            tracing::error!(%err, "Postgres task change notification error");
-                        }
-                    };
-
-                }
-
-                // Pending task polling fallback.
-                _ = polling_interval.tick() => {
-                    self.trigger_task_processing(concurrency_limit.clone(), &mut processing_tasks).await;
+                    // Pending task polling fallback
+                    _ = polling_interval.tick() => {
+                        self.trigger_task_processing(concurrency_limit.clone(), &mut processing_tasks).await;
+                    }
                 }
             }
         }
-
-        Ok(())
     }
 
     async fn handle_shutdown(&self, processing_tasks: &mut JoinSet<()>) -> Result {
@@ -579,14 +652,15 @@ impl<T: Task + Sync> Worker<T> {
         );
 
         // Wait for processing tasks to complete or timeout
-        let shutdown_result = tokio::time::timeout(task_timeout.try_into()?, async {
-            while let Some(res) = processing_tasks.join_next().await {
-                if let Err(err) = res {
-                    tracing::error!(%err, "A processing task failed during shutdown");
+        let shutdown_result =
+            tokio::time::timeout(crate::duration::span_to_duration(task_timeout)?, async {
+                while let Some(res) = processing_tasks.join_next().await {
+                    if let Err(err) = res {
+                        tracing::error!(%err, "A processing task failed during shutdown");
+                    }
                 }
-            }
-        })
-        .await;
+            })
+            .await;
 
         match shutdown_result {
             Ok(_) => {
@@ -738,7 +812,9 @@ impl<T: Task + Sync> Worker<T> {
         err
     )]
     pub async fn process_next_task(&self) -> Result<Option<TaskId>> {
-        let Some(in_progress_task) = self.queue.dequeue().await? else {
+        let mut conn = self.queue.pool.acquire().await?;
+
+        let Some(in_progress_task) = self.queue.dequeue_from_conn(&mut conn).await? else {
             return Ok(None);
         };
 
@@ -746,7 +822,7 @@ impl<T: Task + Sync> Worker<T> {
         tracing::Span::current().record("task.id", task_id.as_hyphenated().to_string());
 
         // Transaction scoped to the task execution.
-        let mut tx = self.queue.pool.begin().await?;
+        let mut tx = conn.begin().await?;
 
         // Acquire an advisory lock on either the concurrency key or the task
         // ID.
@@ -756,13 +832,13 @@ impl<T: Task + Sync> Worker<T> {
 
         let input: T::Input = serde_json::from_value(in_progress_task.input.clone())?;
 
-        let timeout = pg_interval_to_span(&in_progress_task.timeout)
-            .try_into()
-            .expect("Task timeout should be compatible with std::time");
+        let timeout =
+            crate::duration::span_to_duration(pg_interval_to_span(&in_progress_task.timeout))
+                .expect("Task timeout should be compatible with std::time");
 
-        let heartbeat = pg_interval_to_span(&in_progress_task.heartbeat)
-            .try_into()
-            .expect("Task heartbeat should be compatible with std::time");
+        let heartbeat =
+            crate::duration::span_to_duration(pg_interval_to_span(&in_progress_task.heartbeat))
+                .expect("Task heartbeat should be compatible with std::time");
 
         // Spawn a task to send heartbeats alongside task processing.
         let heartbeat_task = tokio::spawn({
@@ -827,6 +903,12 @@ impl<T: Task + Sync> Worker<T> {
     ) -> Result {
         tracing::error!(err = %error, "Task execution encountered an error");
 
+        if let TaskError::Suspended(reason) = error {
+            tracing::info!(%reason, "Task execution suspended");
+            in_progress_task.mark_waiting(conn).await?;
+            return Ok(());
+        }
+
         // Short-circuit on fatal errors.
         if matches!(error, TaskError::Fatal(_)) {
             return self.finalize_task_failure(conn, in_progress_task).await;
@@ -834,7 +916,7 @@ impl<T: Task + Sync> Worker<T> {
 
         in_progress_task.record_failure(conn, error).await?;
 
-        let retry_count = in_progress_task.retry_count(&mut *conn).await?;
+        let retry_count = in_progress_task.attempt_number;
         if retry_count < retry_policy.max_attempts {
             self.schedule_task_retry(conn, in_progress_task, retry_count, retry_policy)
                 .await?;
@@ -857,8 +939,7 @@ impl<T: Task + Sync> Worker<T> {
         let error = &TaskError::TimedOut(timeout.try_into()?);
         in_progress_task.record_failure(&mut *conn, error).await?;
 
-        // Poll count after updating task failure.
-        let retry_count = in_progress_task.retry_count(&mut *conn).await?;
+        let retry_count = in_progress_task.attempt_number;
         if retry_count < retry_policy.max_attempts {
             self.schedule_task_retry(conn, in_progress_task, retry_count, retry_policy)
                 .await?;
@@ -1041,13 +1122,21 @@ mod tests {
 
         // Process the task multiple times to simulate retries
         for retries in 0..3 {
-            let delay = task.retry_policy().calculate_delay(retries);
-            tokio::time::sleep(delay.try_into()?).await;
-            let processed_task_id = worker
-                .process_next_task()
-                .await?
-                .expect("A task should be processed");
-            assert_eq!(task_id, processed_task_id);
+            let start = Instant::now();
+            let timeout = StdDuration::from_secs(10);
+
+            loop {
+                if let Some(processed_task_id) = worker.process_next_task().await? {
+                    assert_eq!(task_id, processed_task_id);
+                    break;
+                }
+
+                if start.elapsed() > timeout {
+                    panic!("Timed out waiting for retry {retries}");
+                }
+
+                tokio::time::sleep(StdDuration::from_millis(100)).await;
+            }
         }
 
         // Verify that the fail_times counter has reached zero
@@ -1067,6 +1156,85 @@ mod tests {
         .await?;
 
         assert_eq!(dequeued_task.state, TaskState::Succeeded);
+
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn fenced_attempts_ignore_stale_workers(pool: PgPool) -> sqlx::Result<(), Error> {
+        struct FenceTask;
+
+        impl Task for FenceTask {
+            type Input = ();
+            type Output = ();
+
+            async fn execute(
+                &self,
+                _: Transaction<'_, Postgres>,
+                _: Self::Input,
+            ) -> TaskResult<Self::Output> {
+                Ok(())
+            }
+        }
+
+        let queue = Queue::builder()
+            .name("fenced_attempts_ignore_stale_workers")
+            .pool(pool.clone())
+            .build()
+            .await?;
+
+        let task = FenceTask;
+        let task_id = queue.enqueue(&pool, &task, &()).await?;
+
+        let in_progress_task = queue.dequeue().await?.expect("A task should be dequeued");
+        assert_eq!(in_progress_task.attempt_number, 1);
+
+        sqlx::query!(
+            r#"
+            update underway.task
+            set last_heartbeat_at = now() - interval '1 hour',
+                lease_expires_at = now() - interval '1 hour'
+            where id = $1
+              and task_queue_name = $2
+            "#,
+            task_id as TaskId,
+            queue.name
+        )
+        .execute(&pool)
+        .await?;
+
+        let reclaimed_task = queue
+            .dequeue()
+            .await?
+            .expect("A reclaimed task should be dequeued");
+        assert!(reclaimed_task.attempt_number > in_progress_task.attempt_number);
+
+        let mut stale_tx = pool.begin().await?;
+        let stale_result = in_progress_task.mark_succeeded(&mut stale_tx).await;
+        stale_tx.rollback().await?;
+        assert!(matches!(
+            stale_result,
+            Err(crate::queue::Error::TaskNotFound(_))
+        ));
+
+        let mut reclaimed_tx = pool.begin().await?;
+        reclaimed_task.mark_succeeded(&mut reclaimed_tx).await?;
+        reclaimed_tx.commit().await?;
+
+        let task_state = sqlx::query_scalar!(
+            r#"
+            select state as "state: TaskState"
+            from underway.task
+            where id = $1
+              and task_queue_name = $2
+            "#,
+            task_id as TaskId,
+            queue.name
+        )
+        .fetch_one(&pool)
+        .await?;
+
+        assert_eq!(task_state, TaskState::Succeeded);
 
         Ok(())
     }
@@ -1095,38 +1263,76 @@ mod tests {
             .build()
             .await?;
 
-        // Start workers before queuing tasks
+        // Start workers before queuing tasks. Polling frequently means the test
+        // does not depend on the workers having subscribed to task changes
+        // before the tasks are enqueued.
         let queue = Arc::new(queue);
         let worker = Worker::new(queue.clone(), LongRunningTask);
         for _ in 0..2 {
             let worker = worker.clone();
-            tokio::spawn(async move { worker.run().await });
+            tokio::spawn(async move { worker.run_every(100.milliseconds()).await });
         }
 
-        // Wait briefly to ensure workers are listening
-        tokio::time::sleep(StdDuration::from_secs(1)).await;
-
-        // Enqueue some tasks now that the worker is listening
+        // Enqueue some tasks
         for _ in 0..5 {
             queue.enqueue(&pool, &LongRunningTask, &()).await?;
+        }
+
+        // A graceful shutdown only drains tasks a worker already picked up, so
+        // wait until nothing is pending before asking the workers to stop.
+        // Otherwise the shutdown notification races the dequeues and tasks that
+        // were never started are counted as missing.
+        let start_time = Instant::now();
+        loop {
+            let pending = sqlx::query_scalar!(
+                r#"
+                select count(*)
+                from underway.task
+                where state = $1
+                "#,
+                TaskState::Pending as _
+            )
+            .fetch_one(&pool)
+            .await?;
+
+            if pending == Some(0) {
+                break;
+            }
+
+            assert!(
+                start_time.elapsed() < StdDuration::from_secs(30),
+                "workers never dequeued every task, still pending: {pending:?}"
+            );
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
         }
 
         // Initiate graceful shutdown
         graceful_shutdown(&pool).await?;
 
-        // Wait for tasks to be done
-        tokio::time::sleep(StdDuration::from_secs(2)).await;
+        // Wait for the in-flight tasks to drain
+        let start_time = Instant::now();
+        let succeeded = loop {
+            let succeeded = sqlx::query_scalar!(
+                r#"
+                select count(*)
+                from underway.task
+                where state = $1
+                "#,
+                TaskState::Succeeded as _
+            )
+            .fetch_one(&pool)
+            .await?;
 
-        let succeeded = sqlx::query_scalar!(
-            r#"
-            select count(*)
-            from underway.task
-            where state = $1
-            "#,
-            TaskState::Succeeded as _
-        )
-        .fetch_one(&pool)
-        .await?;
+            if succeeded == Some(5) {
+                break succeeded;
+            }
+
+            assert!(
+                start_time.elapsed() < StdDuration::from_secs(30),
+                "in-flight tasks did not finish after shutdown, succeeded: {succeeded:?}"
+            );
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+        };
         assert_eq!(succeeded, Some(5));
 
         // New tasks shouldn't be processed
@@ -1191,18 +1397,13 @@ mod tests {
         let worker = Worker::new(queue.clone(), SleepTask);
         let worker_handle = tokio::spawn(async move { worker.run_every(1.second()).await });
 
-        // Ensure the worker has time to dequeue the task
-        tokio::time::sleep(StdDuration::from_secs(1)).await;
-
-        // Monitor last_heartbeat_at during task execution
-        let mut last_heartbeat_at = None;
+        // Wait for the worker to actually pick the task up. Sleeping a fixed
+        // amount here races with dequeue under load.
         let start_time = Instant::now();
-
-        while start_time.elapsed() < StdDuration::from_secs(6) {
-            // Fetch last_heartbeat_at from the database
-            let task_row = sqlx::query!(
+        loop {
+            let state = sqlx::query_scalar!(
                 r#"
-                select last_heartbeat_at as "last_heartbeat_at: i64"
+                select state as "state: TaskState"
                 from underway.task
                 where id = $1
                   and task_queue_name = $2
@@ -1213,19 +1414,71 @@ mod tests {
             .fetch_one(&pool)
             .await?;
 
+            if state == TaskState::InProgress {
+                break;
+            }
+
+            assert!(
+                start_time.elapsed() < StdDuration::from_secs(30),
+                "worker never dequeued the task"
+            );
+            tokio::time::sleep(StdDuration::from_millis(100)).await;
+        }
+
+        // Monitor last_heartbeat_at while the task is still executing.
+        //
+        // Polling happens faster than the heartbeat period, so consecutive
+        // reads may well land inside the same heartbeat window. Only require
+        // that heartbeats never move backwards, then assert that they advanced
+        // over the execution as a whole.
+        let mut first_heartbeat_at = None;
+        let mut last_heartbeat_at = None;
+        let start_time = Instant::now();
+
+        while start_time.elapsed() < StdDuration::from_secs(30) {
+            // Fetch last_heartbeat_at from the database
+            let task_row = sqlx::query!(
+                r#"
+                select last_heartbeat_at as "last_heartbeat_at: i64",
+                       state as "state: TaskState"
+                from underway.task
+                where id = $1
+                  and task_queue_name = $2
+                "#,
+                task_id as TaskId,
+                queue.name
+            )
+            .fetch_one(&pool)
+            .await?;
+
+            // Once the task stops running the heartbeat stops advancing by
+            // design, so there is nothing further to observe.
+            if task_row.state != TaskState::InProgress {
+                break;
+            }
+
             let current_heartbeat = task_row
                 .last_heartbeat_at
                 .expect("A heartbeat should be set");
 
             if let Some(prev_heartbeat) = last_heartbeat_at {
-                // Ensure last_heartbeat_at is being updated
-                assert!(current_heartbeat > prev_heartbeat);
+                // Ensure last_heartbeat_at is never rolled back
+                assert!(current_heartbeat >= prev_heartbeat);
             }
+            first_heartbeat_at.get_or_insert(current_heartbeat);
             last_heartbeat_at = Some(current_heartbeat);
 
             // Sleep before the next check
-            tokio::time::sleep(StdDuration::from_secs(1)).await;
+            tokio::time::sleep(StdDuration::from_millis(500)).await;
         }
+
+        // Ensure last_heartbeat_at was actually being updated as the task ran
+        let first_heartbeat_at = first_heartbeat_at.expect("A heartbeat should have been observed");
+        let last_heartbeat_at = last_heartbeat_at.expect("A heartbeat should have been observed");
+        assert!(
+            last_heartbeat_at > first_heartbeat_at,
+            "heartbeat did not advance while the task was executing"
+        );
 
         // Wait for the task to complete
         worker_handle.abort(); // Ensure the worker task is stopped

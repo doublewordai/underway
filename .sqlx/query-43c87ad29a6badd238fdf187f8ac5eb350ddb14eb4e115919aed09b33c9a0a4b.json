@@ -6,13 +6,7 @@
       {
         "ordinal": 0,
         "name": "timeout",
-        "type_info": "Interval",
-        "origin": {
-          "Table": {
-            "table": "underway.task",
-            "name": "timeout"
-          }
-        }
+        "type_info": "Interval"
       }
     ],
     "parameters": {

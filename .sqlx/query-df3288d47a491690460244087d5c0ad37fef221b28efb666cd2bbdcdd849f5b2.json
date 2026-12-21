@@ -6,24 +6,12 @@
       {
         "ordinal": 0,
         "name": "id",
-        "type_info": "Uuid",
-        "origin": {
-          "Table": {
-            "table": "underway.task",
-            "name": "id"
-          }
-        }
+        "type_info": "Uuid"
       },
       {
         "ordinal": 1,
         "name": "task_queue_name",
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "underway.task",
-            "name": "task_queue_name"
-          }
-        }
+        "type_info": "Text"
       }
     ],
     "parameters": {

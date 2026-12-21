@@ -6,35 +6,17 @@
       {
         "ordinal": 0,
         "name": "schedule",
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "underway.task_schedule",
-            "name": "schedule"
-          }
-        }
+        "type_info": "Text"
       },
       {
         "ordinal": 1,
         "name": "timezone",
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "underway.task_schedule",
-            "name": "timezone"
-          }
-        }
+        "type_info": "Text"
       },
       {
         "ordinal": 2,
         "name": "input",
-        "type_info": "Jsonb",
-        "origin": {
-          "Table": {
-            "table": "underway.task_schedule",
-            "name": "input"
-          }
-        }
+        "type_info": "Jsonb"
       }
     ],
     "parameters": {

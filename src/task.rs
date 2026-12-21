@@ -14,13 +14,13 @@
 //!
 //! # Implementing `Task`
 //!
-//! Generally you'll want to use the higher-level [`Job`](crate::Job)
+//! Generally you'll want to use the higher-level [`Workflow`](crate::Workflow)
 //! abstraction instead of implementing `Task` yourself. Its workflow is more
 //! ergonomic and therefore preferred for virtually all cases.
 //!
 //! However, it's possible to implement the trait directly. This may be useful
 //! for building more sophisticated behavior on top of the task concept that
-//! isn't already provided by `Job`.
+//! isn't already provided by `Workflow`.
 //!
 //! ```
 //! use serde::{Deserialize, Serialize};
@@ -138,6 +138,13 @@ pub enum Error {
     #[error("Task timed out after {0} during execution")]
     TimedOut(SignedDuration),
 
+    /// Indicates execution has suspended while waiting for external work.
+    ///
+    /// This is used by workflow-style tasks that need to pause until a durable
+    /// side effect completes.
+    #[error("{0}")]
+    Suspended(String),
+
     /// Error indicating that the task has encountered an unrecoverable error
     /// state.
     ///
@@ -164,13 +171,13 @@ pub enum Error {
 ///
 ///```rust
 /// use tokio::net;
-/// use underway::{Job, To, ToTaskResult};
+/// use underway::{ToTaskResult, Transition, Workflow};
 ///
-/// Job::<(), ()>::builder().step(|_, _| async {
+/// Workflow::<(), ()>::builder().step(|_, _| async {
 ///     // If we can't resolve DNS the issue may be transient and recoverable.
 ///     net::lookup_host("example.com:80").await.retryable()?;
 ///
-///     To::done()
+///     Transition::complete()
 /// });
 /// ```
 ///
@@ -179,13 +186,13 @@ pub enum Error {
 /// ```rust
 /// use std::env;
 ///
-/// use underway::{Job, To, ToTaskResult};
+/// use underway::{ToTaskResult, Transition, Workflow};
 ///
-/// Job::<(), ()>::builder().step(|_, _| async {
+/// Workflow::<(), ()>::builder().step(|_, _| async {
 ///     // If the API_KEY environment variable isn't set we can't recover.
 ///     let api_key = env::var("API_KEY").fatal()?;
 ///
-///     To::done()
+///     Transition::complete()
 /// });
 /// ```
 pub trait ToTaskResult<T> {
@@ -438,7 +445,9 @@ pub trait Task: Send + 'static {
     /// This is used by workers to update the task row with the current
     /// timestamp. Doing so makes it possible to detect tasks that may have
     /// become stuck, for example because a worker crashed or otherwise
-    /// didn't exit cleanly.
+    /// didn't exit cleanly. When a heartbeat is considered stale, a new attempt
+    /// may be created and older attempts are fenced out from updating task
+    /// state.
     ///
     /// The default is 30 seconds.
     ///
@@ -522,7 +531,7 @@ pub trait Task: Send + 'static {
     /// Specifies the priority of the task.
     ///
     /// Higher-priority tasks will be processed before lower-priority ones. This
-    /// can be useful in systems where certain jobs are time-sensitive and
+    /// can be useful in systems where certain workflows are time-sensitive and
     /// need to be handled before others.
     ///
     /// The default priority is `0`, and higher numbers represent higher
@@ -557,6 +566,55 @@ pub trait Task: Send + 'static {
     fn priority(&self) -> i32 {
         0
     }
+
+    /// Defines the retry policy for a specific input.
+    ///
+    /// Defaults to [`retry_policy`](Task::retry_policy).
+    fn retry_policy_for(&self, _input: &Self::Input) -> RetryPolicy {
+        self.retry_policy()
+    }
+
+    /// Provides the task execution timeout for a specific input.
+    ///
+    /// Defaults to [`timeout`](Task::timeout).
+    fn timeout_for(&self, _input: &Self::Input) -> Span {
+        self.timeout()
+    }
+
+    /// Provides task time-to-live for a specific input.
+    ///
+    /// Defaults to [`ttl`](Task::ttl).
+    fn ttl_for(&self, _input: &Self::Input) -> Span {
+        self.ttl()
+    }
+
+    /// Provides a delay before dequeue for a specific input.
+    ///
+    /// Defaults to [`delay`](Task::delay).
+    fn delay_for(&self, _input: &Self::Input) -> Span {
+        self.delay()
+    }
+
+    /// Provides the heartbeat interval for a specific input.
+    ///
+    /// Defaults to [`heartbeat`](Task::heartbeat).
+    fn heartbeat_for(&self, _input: &Self::Input) -> Span {
+        self.heartbeat()
+    }
+
+    /// Provides the concurrency key for a specific input.
+    ///
+    /// Defaults to [`concurrency_key`](Task::concurrency_key).
+    fn concurrency_key_for(&self, _input: &Self::Input) -> Option<String> {
+        self.concurrency_key()
+    }
+
+    /// Provides the priority for a specific input.
+    ///
+    /// Defaults to [`priority`](Task::priority).
+    fn priority_for(&self, _input: &Self::Input) -> i32 {
+        self.priority()
+    }
 }
 
 /// Represents the possible states a task can be in.
@@ -568,6 +626,9 @@ pub enum State {
 
     /// Currently being processed.
     InProgress,
+
+    /// Execution suspended while waiting for external activity completion.
+    Waiting,
 
     /// Execute completed successfully.
     Succeeded,

@@ -13,30 +13,19 @@
               "Enum": [
                 "pending",
                 "in_progress",
+                "waiting",
                 "succeeded",
                 "cancelled",
                 "failed"
               ]
             }
           }
-        },
-        "origin": {
-          "Table": {
-            "table": "underway.task",
-            "name": "state"
-          }
         }
       },
       {
         "ordinal": 1,
         "name": "delay",
-        "type_info": "Interval",
-        "origin": {
-          "Table": {
-            "table": "underway.task",
-            "name": "delay"
-          }
-        }
+        "type_info": "Interval"
       }
     ],
     "parameters": {
